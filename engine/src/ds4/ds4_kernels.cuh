@@ -272,7 +272,13 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
                  int kfmt = kKvFp4p, bool tc = true, bool tile128 = false);
 /// (Wave 4, TLLX_LIVE_index_v7=1) Volta sm_70 FP16-WMMA tensor-core indexer for kKvFp4p (heads=32, hd=128).
 /// (Wave 4 / Wave 6, TLLX_LIVE_index_v7=0|1|2): 0=tile128 FP32, 1=Volta FP16 WMMA, 2=Volta INT8 __dp4a (62.8 TOPS).
+/// 3: mode 2's bits, the keys decoded in registers.
 void index_v7_set(int mode);
+/// index_score's FP32 kernel for kKvFp4p keys (hd 128) whatever is switched on: what the checks measure a mode against
+void index_score_ref(const float* q, const float* w, const void* k, int heads, int T, int n, const int* cand, int cand_stride,
+                     int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s);
+/// TLLX_LIVE_index_v7=3's kernel on this GPU: all 65,536 codewords, then its scores against mode 2's and the FP32 kernel's
+bool index_v7_check(int dev, cudaStream_t s, std::string& err);
 /// index_score_rows' keys a row each: row t's conversation's own array.  Passed by value with the launch, so the
 /// caller may fill the next layer's at once (#1743: a pinned host array uploaded with cudaMemcpyAsync and filled again
 /// for the next layer before the copy ran gave a row another layer's keys)
@@ -368,6 +374,9 @@ bool sparse_v2_rows_takes(int T, int heads, const AttnScratch& scr);
 /// the unpacked window and sparse v2 (the mode set now) out of the rings, against the window buffer's - rings, backups and
 /// outputs, one conversation's windows and two conversations' where the scratch takes those, bit for bit
 bool direct_ring_check(int dev, cudaStream_t s, int heads, int sel_stride, const AttnScratch& scr, std::string& err);
+/// (TLLX_LIVE_sparse_v2=2 and up) the mode set now against mode 1's FP32, within the mode's tolerance: the window buffer and
+/// the rings, a few selected rows and 512 of them (true for mode 1, and where no window takes sparse v2)
+bool sparse_v2_check(int dev, cudaStream_t s, int heads, int sel_stride, const AttnScratch& scr, std::string& err);
 /// (rw: the window's rows from there, `win` unread - only where sparse_v2_takes said so)
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,

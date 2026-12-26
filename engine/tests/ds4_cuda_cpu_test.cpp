@@ -5,7 +5,7 @@
 //   iq1, iq2       MAYA_DS4_IQ_REPACK: IQ1_S and IQ2_XXS experts in planes (ds4_iq_repack.hpp, ds4_iq_planes.cuh) against
 //   set1, set2     the kernels on the GGUF's bytes - token and window experts; the light and the tile sets of a prompt
 //   dec1, dec2     TLLX_LIVE_pp_dec: the prompt experts' FP16 values from three products, against deq8's
-//   check1, check2 the check the engine makes of all of them on its GPUs before it loads one
+//   check1, check2, check2xs, check2s (and each with -1024, -1280: the experts' FFN) the check the engine makes of all of them on its GPUs before it loads one
 // Build: g++ -O2 -std=c++20 -ffp-contract=off -I tests/cuda_cpu -I src/ds4 -I include -I third_party/ggml
 #define DS4_CUDA_CPU 1
 #define DS4_PLUGIN_SDK 1
@@ -464,10 +464,14 @@ void test_sets(const char* name) {
     std::printf("%s: %d launches\n", name, set_case<T, R>(2048, 256, rng));
 }
 template <int T, int R>
-void test_check(const char* name) {   // (the engine's own before it loads an expert in planes)
-    const std::string err = planes_twins_t<T, R>(nullptr);
-    expect(err.empty(), std::string(name) + ": " + err);
-    std::printf("%s: the engine's own check\n", name);
+void test_check(const std::string& only, const std::string& name) {   // (the engine's own before it loads an expert in planes)
+    for (int ff : {768, 1024, 1280}) {   // (each width a part of its own: check1, check1-1024, check1-1280)
+        const std::string part = name + (ff == 768 ? "" : "-" + std::to_string(ff));
+        if (!only.empty() && only != part) continue;
+        const std::string err = planes_twins_t<T, R>(nullptr, ff);
+        expect(err.empty(), part + ": " + err);
+        std::printf("%s: the engine's own check\n", part.c_str());
+    }
 }
 
 template <int T, int R>
@@ -498,10 +502,10 @@ int main(int argc, char** argv) {
         if (seed == 1 && (only.empty() || only == "dec2")) test_pp_dec<kIQ2_XXS, kIQ2_XXSR>("dec2");
         if (seed == 1 && (only.empty() || only == "dec2xs")) test_pp_dec<kIQ2_XS, kIQ2_XSR>("dec2xs");
         if (seed == 1 && (only.empty() || only == "dec2s")) test_pp_dec<kIQ2_S, kIQ2_SR>("dec2s");
-        if (seed == 1 && (only.empty() || only == "check1")) test_check<kIQ1_S, kIQ1_SR>("check1");
-        if (seed == 1 && (only.empty() || only == "check2")) test_check<kIQ2_XXS, kIQ2_XXSR>("check2");
-        if (seed == 1 && (only.empty() || only == "check2xs")) test_check<kIQ2_XS, kIQ2_XSR>("check2xs");
-        if (seed == 1 && (only.empty() || only == "check2s")) test_check<kIQ2_S, kIQ2_SR>("check2s");
+        if (seed == 1) test_check<kIQ1_S, kIQ1_SR>(only, "check1");
+        if (seed == 1) test_check<kIQ2_XXS, kIQ2_XXSR>(only, "check2");
+        if (seed == 1) test_check<kIQ2_XS, kIQ2_XSR>(only, "check2xs");
+        if (seed == 1) test_check<kIQ2_S, kIQ2_SR>(only, "check2s");
     }
     if (g_fail) return std::printf("%d failures\n", g_fail), 1;
     std::printf("bit for bit\n");

@@ -1,6 +1,7 @@
 // tests/ds4_kv_cpu_test.cpp - parts of src/ds4/ds4_kernels.cu and ds4_sparse_v2.cuh themselves, run on the CPU
 // (tests/cuda_cpu), bit for bit against the kernels they replace.  No GPU, no model.
 //   fp8     every E4M3 code at every scale: the ring rows' new decode (v2_fp8x4) against ring_row_to_ext's BF16 value
+//   index   TLLX_LIVE_index_v7=3's register decode: all 65,536 codewords against E2M1's definition
 //   finish  the kernels cut to a vector's length (fin_tier) against the general one, every rounding, rope, packed rows
 //   comp    the compressor with its ratio known against the general one
 //   ring    TLLX_LIVE_direct_ring: kv_rows without the window's unpacked rows, then sparse v2 (its three modes) out of
@@ -13,7 +14,8 @@
 //           prompt's tensor-core attention with it against without
 //   q8k     TLLX_LIVE_hc_q8k: hc_msn's norm block with the Q8_K rows of its x (both grids): ggml's rounding in plain C++
 //           on them, ties and an all-zero block among them, and every other output as without
-//   check   the checks the engine itself makes on its GPUs before it uses these kernels, their host parts included
+//   check   the checks the engine itself makes on its GPUs before it uses these kernels, their host parts included;
+//           check-v2-1 .. -5: those of sparse v2's modes (against FP32, and out of the rings), a full selection among them
 // ds4_kernels_cpu.inc: tools/ds4/cpu_test_parts.py's extract of ds4_kernels.cu
 #define DS4_CUDA_CPU 1
 #include "../src/ds4/ds4_kernels.cuh"
@@ -400,25 +402,55 @@ void test_ar2() {
     std::printf("ar2: %d windows\n", runs);
 }
 
-void groups_of(const unsigned long long* plan, int T, int k, unsigned long long* gp, int* gs, int* ge, int* ng);
-void test_check() {
+// TLLX_LIVE_index_v7=3's decode, the formula the device runs (its PRMT as PTX defines it): every codeword against E2M1
+void test_index() {
+    constexpr float mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    int masked = 0;
+    for (uint32_t hw = 0; hw < 65536u; ++hw) {
+        uint32_t want = 0, signs = 0;
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t c = hw >> (4 * k) & 15u;
+            want |= (uint32_t) (uint8_t) (int8_t) ((c & 8u ? -2.0f : 2.0f) * mag[c & 7u]) << (8 * k);
+            signs |= (c & 8u ? 255u : 0u) << (8 * k);
+        }
+        expect((uint32_t) e2m1_prmt_x4(hw) == want, "index codeword " + std::to_string(hw));
+        expect(e2m1_sign_x4(hw) == signs, "index sign mask " + std::to_string(hw));
+        masked += __byte_perm(hw, hw << 4, 0x9d8cu) != signs;   // (what __byte_perm gives in its place)
+    }
+    expect(masked > 60000, "__byte_perm replicated signs: the stub is no longer CUDA's");
+    std::printf("index: 65536 codewords (%d of the sign masks wrong by __byte_perm)\n", masked);
+}
+
+struct LateNull {   // (the null stream's fills and uploads land as late as CUDA lets them: a check may not count on them)
+    LateNull() { cuda_cpu::late_null() = true; }
+    ~LateNull() { cuda_cpu::null_land(), cuda_cpu::late_null() = false; }
+};
+// the checks of sparse v2's modes, each a part of its own (check-v2-1 .. check-v2-5)
+void test_check_v2(int mode) {
     std::string err;
-    struct Late {   // (the null stream's fills and uploads land as late as CUDA lets them: a check may not count on them)
-        Late() { cuda_cpu::late_null() = true; }
-        ~Late() { cuda_cpu::null_land(), cuda_cpu::late_null() = false; }
-    } late;
-    const auto pass = [&](bool ok, const std::string& what) { expect(ok, what + ": " + err), err.clear(); };
-    pass(tiers_check(0, nullptr, err), "tiers_check");
-    pass(tiers_on(), "tiers_check left the general kernels on");
-    AttnScratch scr;   // (as the model allocates it: 7 queries' rows, and the partials of 8 fixed splits)
-    constexpr int kSel = 96, kHd = 512, kNh = 32, kSplits = 8;
+    const LateNull late;
+    const auto pass = [&](bool ok, const std::string& what) { expect(ok, what + ", mode " + std::to_string(mode) + ": " + err), err.clear(); };
+    AttnScratch scr;   // (as the model allocates it: 7 queries' rows, and the partials of the fixed splits)
+    constexpr int kSel = 512, kHd = 512, kNh = 32, kSplits = 16;   // (a full selection, over production's splits)
+    sparse_v2_splits_set(kSplits);
     Buf<uint16_t> rows((size_t) kAttnScratchT * kSel * kHd);
     Buf<float> v2((size_t) kSplits * (kNh / kV2Heads) * kWin * kV2Slot);
     scr.rows = rows.p(), scr.max_t = kAttnScratchT, scr.cap = kSel, scr.v2 = v2.p(), scr.v2_floats = v2.n;
-    for (int mode : {1, 2, 3, 4, 5}) {
-        sparse_v2_mode_set(mode);
-        pass(direct_ring_check(0, nullptr, kNh, kSel, scr, err), "direct_ring_check, mode " + std::to_string(mode));
-    }
+    sparse_v2_mode_set(mode);
+    pass(sparse_v2_check(0, nullptr, kNh, kSel, scr, err), "sparse_v2_check");
+    pass(direct_ring_check(0, nullptr, kNh, kSel, scr, err), "direct_ring_check");
+    expect(g_sparse_v2_mode.load() == mode, "the checks left another sparse v2 mode on");
+    sparse_v2_splits_set(0);
+}
+
+void groups_of(const unsigned long long* plan, int T, int k, unsigned long long* gp, int* gs, int* ge, int* ng);
+void test_check() {
+    std::string err;
+    const LateNull late;
+    const auto pass = [&](bool ok, const std::string& what) { expect(ok, what + ": " + err), err.clear(); };
+    pass(tiers_check(0, nullptr, err), "tiers_check");
+    pass(tiers_on(), "tiers_check left the general kernels on");
+    pass(index_v7_check(0, nullptr, err), "index_v7_check");
     const int devs[2] = {0, 1};
     const cudaStream_t s[2] = {nullptr, nullptr};
     for (int nx : {1, 2, 4}) pass(ar2_one_check(devs, s, nx, err), "ar2_one_check, blocks " + std::to_string(nx));
@@ -645,6 +677,7 @@ int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     const auto want = [&](const char* n) { return only.empty() || only == n; };
     if (want("fp8")) test_fp8();
+    if (want("index")) test_index();
     for (unsigned seed : {1u, 2u}) {   // (two interleavings of a block's threads)
         cuda_cpu::seed() = seed;
         if (want("finish")) test_finish();
@@ -655,6 +688,8 @@ int main(int argc, char** argv) {
         if (want("v7")) test_v7();
         if (want("q8k")) test_q8k();
         if (want("check")) test_check();
+        for (int mode = 1; mode <= 5; ++mode)
+            if (want(("check-v2-" + std::to_string(mode)).c_str())) test_check_v2(mode);
     }
     if (g_fail) return std::printf("%d failures\n", g_fail), 1;
     std::printf("bit for bit\n");

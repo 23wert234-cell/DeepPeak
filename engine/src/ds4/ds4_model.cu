@@ -1831,16 +1831,23 @@ struct Model::Impl {
     // compared - the calls and the rows that differed, every 256 calls
     bool topk_check = std::getenv("DS4_TOPK_CHECK") != nullptr;
     std::atomic<long long> tkc_calls{0}, tkc_bad{0};
-    // DS4_INDEX_CHECK=1: each window's indexer scores (the tensor cores' kernel) again on the CUDA cores, into the score
-    // rows past the window's - the -inf the same, and the largest difference of the row's largest, every 256 calls
+    // DS4_INDEX_CHECK=1: each window's indexer scores (whichever kernel is switched on) again by the FP32 kernel
+    // (index_score_ref: no switch reaches it), into the score rows past the window's - the -inf the same, and the largest
+    // difference of the row's largest, every 256 calls.  A GPU's first call also runs index_v7_check: every FP4 codeword
     bool index_check = std::getenv("DS4_INDEX_CHECK") != nullptr;
     std::atomic<long long> ixc_calls{0}, ixc_bad{0};
     std::atomic<uint32_t> ixc_worst{0};   // (a float's bits)
+    std::atomic<uint64_t> ixc_codes{0};   // (the GPUs whose codewords were looked at)
     void index_check_rows(Dev& d, int il, const float* q, const float* w, const uint8_t* kp, int T, int n, const int* cand,
                           int blk, const Rows& lim, long long ss, cudaStream_t s) {
         if (2 * T > kWin || n <= 0) return;
         float* ref = d.scores + (size_t) T * ss;
-        index_score(q, w, kp, g.ix_heads, g.ix_hd, T, n, cand, (int) cand_stride(), blk, lim, ref, ss, s, kKvFp4p, false);
+        if (const uint64_t bit = 1ull << (d.id & 63); g.ix_heads == 32 && !(ixc_codes.fetch_or(bit) & bit)) {
+            std::string why;
+            const bool good = index_v7_check(d.id, s, why);
+            std::fprintf(stderr, "index check: CUDA%d TLLX_LIVE_index_v7=3's codewords: %s\n", d.id, good ? "all 65536 right" : why.c_str());
+        }
+        index_score_ref(q, w, kp, g.ix_heads, T, n, cand, (int) cand_stride(), blk, lim, ref, ss, s);
         std::vector<float> a((size_t) T * n), b((size_t) T * n);
         cudaMemcpy2DAsync(a.data(), (size_t) n * 4, d.scores, (size_t) ss * 4, (size_t) n * 4, (size_t) T,
                           cudaMemcpyDeviceToHost, s);
@@ -3128,6 +3135,8 @@ struct Model::Impl {
     bool pp_sparse_fp16 = false;          // (Wave 7, TLLX_LIVE_pp_sparse_fp16=1: single-pass FP16 WMMA prefill sparse attn)
     std::atomic<bool> taps_local_valid{false};
     bool direct_ring = false;             // (TLLX_LIVE_direct_ring=1: sparse v2 reads the window out of its KV ring)
+    int sparse_v2_ok = 0;                 // (the sparse v2 modes checked against FP32, a bit each)
+    bool index_v7_3_ok = false;           // (index_v7_check passed on every GPU)
     int direct_ring_ok = 0;               // (the sparse v2 modes checked, a bit each)
     int ar2_one = 0;                      // (TLLX_LIVE_ar2_one=1..4: a small window's all-reduce exchanged by so many blocks)
     int ar2_one_ok = 0;                   // (the block counts checked, a bit each)
@@ -3217,6 +3226,30 @@ struct Model::Impl {
         q6r_v5 = v5;
         q6r::v5.store(v5, std::memory_order_relaxed);
 
+        const auto trunk_heads = [&](size_t di) {   // (a trunk layer's share of the heads on this GPU)
+            int heads = 0;
+            for (const Layer& l0 : L)
+                for (int m = 0; m < l0.nm && !l0.mtp; ++m)
+                    if (member(l0, m).dev == (int) di) heads = std::max(heads, member(l0, m).ahn);
+            return heads;
+        };
+        // (every mode above 1 against FP32 first, the rings asked for or not: one that is off on any GPU is not used)
+        if (const int sv2_bit = 1 << sparse_v2_mode; sparse_v2 && sparse_v2_mode >= 2 && !(sparse_v2_ok & sv2_bit) && g.hd == 512) {
+            bool good = true;
+            for (size_t di = 0; di < devs.size() && good; ++di) {
+                Dev& d = devs[di];
+                const int heads = trunk_heads(di);
+                good = heads == 0 || sparse_v2_check(d.id, d.st, heads, (int) topk_stride(), d.attn_scr, e);
+            }
+            if (good) {
+                sparse_v2_ok |= sv2_bit;
+                std::fprintf(stderr, "ds4: TLLX_LIVE_sparse_v2=%d: verified against FP32\n", sparse_v2_mode);
+            } else {
+                std::fprintf(stderr, "ds4: TLLX_LIVE_sparse_v2=%d refused, FP32 (1) in its place: %s\n", sparse_v2_mode, e.c_str());
+                sparse_v2_mode = 1;
+                sparse_v2_mode_set(1);
+            }
+        }
         const int bit = 1 << sparse_v2_mode;
         if (ring && !sparse_v2) {
             std::fprintf(stderr, "ds4: TLLX_LIVE_direct_ring=1 needs TLLX_LIVE_sparse_v2=1..4 - stays off\n");
@@ -3224,10 +3257,7 @@ struct Model::Impl {
         }
         for (size_t di = 0; di < devs.size() && ring && !(direct_ring_ok & bit); ++di) {
             Dev& d = devs[di];
-            int heads = 0;   // (a trunk layer's share of the heads on this GPU)
-            for (const Layer& l0 : L)
-                for (int m = 0; m < l0.nm && !l0.mtp; ++m)
-                    if (member(l0, m).dev == (int) di) heads = std::max(heads, member(l0, m).ahn);
+            const int heads = trunk_heads(di);
             if (heads > 0 && (g.win != 128 || g.hd != 512 ||
                               !direct_ring_check(d.id, d.st, heads, (int) topk_stride(), d.attn_scr, e))) {
                 std::fprintf(stderr, "ds4: TLLX_LIVE_direct_ring=1 refused: %s\n", e.empty() ? "another window shape" : e.c_str());
@@ -3416,6 +3446,7 @@ struct Model::Impl {
             else if (std::strcmp(k, "MAYA_DS4_RESIDENT_SKIP_W") == 0) res_skip_w_live = std::max(0.0f, std::min(0.9f, (float) std::atof(v)));
             else if (std::strcmp(k, "MAYA_DS4_RESIDENT_TOPK") == 0) res_topk_live = std::max(0, std::min(kPicks, std::atoi(v)));
             else if (std::strcmp(k, "MAYA_DS4_FLY_NO_REPEAT") == 0) { fly_no_repeat = std::atoi(v) != 0; std::fprintf(stderr, "replay protect=%d\n", int(fly_no_repeat)); }
+            else if (std::strcmp(k, "MAYA_DS4_FLY_PROTECT") == 0) fly_protect = std::atoi(v) != 0;
             else if (std::strcmp(k, "MAYA_DS4_FLY_WINDOW") == 0) fly_live.window = std::max(0, std::min(2, std::atoi(v)));
             else if (std::strcmp(k, "MAYA_DS4_FLY_TOPK") == 0) fly_live.topk = std::atoi(v);
             else if (std::strcmp(k, "MAYA_DS4_FLY_MIN_P") == 0) fly_live.min_p = (float) std::atof(v);
@@ -3822,6 +3853,14 @@ struct Model::Impl {
         if (draft_lazy_tp != draft_lazy_tp_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_draft_lazy_tp=%d\n", (int) draft_lazy_tp_new);
         draft_lazy_tp = draft_lazy_tp_new;
+        if (index_v7_new == 3 && !index_v7_3_ok) {   // (its codewords and scores first, on every GPU; else mode 2, its bits)
+            std::string why;
+            for (const Dev& d : devs)
+                if (why.empty() && !index_v7_check(d.id, d.st, why)) index_v7_new = 2;
+            index_v7_3_ok = index_v7_new == 3;
+            if (index_v7_3_ok) std::fprintf(stderr, "ds4: TLLX_LIVE_index_v7=3: all 65536 codewords and mode 2's bits verified on every GPU\n");
+            else std::fprintf(stderr, "ds4: TLLX_LIVE_index_v7=3 refused, 2 in its place: %s\n", why.c_str());
+        }
         if (index_v7 != index_v7_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_index_v7=%d\n", index_v7_new);
         index_v7 = index_v7_new;
@@ -6805,6 +6844,13 @@ struct Model::Impl {
             err = o.pack + "/ds4.txt: incomplete geometry";
             return false;
         }
+        const bool fly_known = fly_tokens.load(o.pack + "/tokenizer/vocab.json", g.vocab, g.eos);
+        if (fly_protect && !fly_known)   // (said whatever the window: DS4_LIVE_TUNE may open it later)
+            std::fprintf(stderr, "ds4: FLy stays exact: no readable %s/tokenizer/vocab.json to know the tool calls' tokens by "
+                                 "(DS4_FLY_PROTECT=0: FLy without them)\n", o.pack.c_str());
+        else if (fly_protect)
+            std::fprintf(stderr, "ds4: FLy leaves the control and tool-call tokens to the target (%s)\n", fly_tokens.dsml() >= 0
+                         ? ("DSML marker " + std::to_string(fly_tokens.dsml())).c_str() : "no DSML marker in this vocabulary");
         if (g.hd != 512 || g.ix_hd != 128 || g.k_exp > 8 || g.hc > 8) {
             err = "geometry not covered (head_dim " + std::to_string(g.hd) + ", index_head_dim " +
                   std::to_string(g.ix_hd) + ", experts per token " + std::to_string(g.k_exp) + ")";
@@ -27292,6 +27338,10 @@ struct Model::Impl {
     const maya::ds4::FlyCfg& fly_cfg() const { return fly_live; }
     maya::ds4::FlyStats fly_st;
     bool fly_no_repeat = ds4_env("DS4_FLY_NO_REPEAT") != nullptr && std::atoi(ds4_env("DS4_FLY_NO_REPEAT")) != 0;
+    // DS4_FLY_PROTECT=0 (MAYA_DS4_FLY_PROTECT live): FLy may trade the answer's structure tokens too (FlyTokens; on unless
+    // set, and without the pack's vocabulary FLy then keeps every exact pick)
+    bool fly_protect = ds4_env("DS4_FLY_PROTECT") == nullptr || std::atoi(ds4_env("DS4_FLY_PROTECT")) != 0;
+    maya::ds4::FlyTokens fly_tokens;
     std::vector<float> fly_buf;
     // the picks `pick` of a verify window of n drafts, the exact rule keeping m: the drafts FLy keeps; lg: the window's
     // first logits row on the head device (set as the current device by the caller), its stream hd.st
@@ -27302,6 +27352,7 @@ struct Model::Impl {
         uint64_t deferred = 0;
         const int kept = maya::ds4::fly_extend(m, n, pick, drafts, c, [&](int row, int tok) {
             // p0 holds the anchor, draft i is at p0 + 1 + i.
+            if (fly_protect && fly_tokens.keep(pick[row], tok, history, p0 + 1 + row)) return false;
             if (maya::ds4::fly_preserve_pick(fly_no_repeat, pen_n, cur_bias != nullptr, history, p0 + 2 + row))
                 return false;
             if (c.topk <= 0 && c.min_p <= 0.0f) return true;

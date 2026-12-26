@@ -22,8 +22,8 @@ bool twin_experts(check::Twins& t, int E, int FF, size_t exps, size_t gb, size_t
 }
 
 template <int T, int R>
-std::string planes_twins_t(cudaStream_t s) {
-    constexpr int E = 5120, FF = 768, kExp = 2, W = 6, kEnt = 8 * W;   // (experts; window rows, 8 entries each)
+std::string planes_twins_t(cudaStream_t s, int FF) {
+    constexpr int E = 5120, kExp = 2, W = 6, kEnt = 8 * W;   // (experts; window rows, 8 entries each)
     check::Twins t(s);
     const auto up256 = [](size_t v) { return (v + 255) / 256 * 256; };
     const size_t gb = up256(row_bytes_t<T>(E) * (size_t) FF), blob = 2 * gb + up256(row_bytes_t<T>(FF) * (size_t) E);
@@ -119,14 +119,16 @@ std::string planes_twins_t(cudaStream_t s) {
 }
 [[maybe_unused]] static bool planes_twins(int dev, cudaStream_t s, std::string& err) {
     const check::OnDevice on(dev);
-    err = on.ok ? planes_twins_t<kIQ1_S, kIQ1_SR>(s) : "no device";
-    if (!err.empty()) return err = "CUDA" + std::to_string(dev) + ", IQ1_S: " + err, false;
-    err = planes_twins_t<kIQ2_XXS, kIQ2_XXSR>(s);
-    if (!err.empty()) return err = "CUDA" + std::to_string(dev) + ", IQ2_XXS: " + err, false;
-    err = planes_twins_t<kIQ2_XS, kIQ2_XSR>(s);
-    if (!err.empty()) return err = "CUDA" + std::to_string(dev) + ", IQ2_XS: " + err, false;
-    err = planes_twins_t<kIQ2_S, kIQ2_SR>(s);
-    if (!err.empty()) return err = "CUDA" + std::to_string(dev) + ", IQ2_S: " + err, false;
+    if (!on.ok) return err = "no device", false;
+    const std::pair<const char*, std::string (*)(cudaStream_t, int)> all[] = {{"IQ1_S", planes_twins_t<kIQ1_S, kIQ1_SR>},
+                                                                              {"IQ2_XXS", planes_twins_t<kIQ2_XXS, kIQ2_XXSR>},
+                                                                              {"IQ2_XS", planes_twins_t<kIQ2_XS, kIQ2_XSR>},
+                                                                              {"IQ2_S", planes_twins_t<kIQ2_S, kIQ2_SR>}};
+    for (const auto& [name, run] : all)
+        for (int ff : {768, 1024, 1280}) {   // (a member's shares of an expert's FFN: a third to a half and a bit)
+            err = run(s, ff);
+            if (!err.empty()) return err = "CUDA" + std::to_string(dev) + ", " + name + " of " + std::to_string(ff) + ": " + err, false;
+        }
     return true;
 }
 // a switch's value for a scope

@@ -759,7 +759,6 @@ __device__ __forceinline__ void v7_splitk_attention(const float* __restrict__ q,
     __half* Pl = (__half*) (sk_smem + kV7SkOffPl);
 
     __shared__ float qf[16], M_s[16], L_s[16], resc_s[16];
-    __shared__ int any_resc_s;
 
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int hb = g * kV2Heads;
@@ -907,10 +906,10 @@ __device__ __forceinline__ void v7_splitk_attention(const float* __restrict__ q,
 
         for (int i = tid; i < 16 * kV7SkLdS; i += kV7SkThreads)
             S_mat[i] = S_tmp[i] + S_tmp[512 + i] + S_tmp[1024 + i] + S_tmp[1536 + i];
-        if (tid == 0) any_resc_s = 0;
         __syncthreads();
 
         // 3. Phase 2: Online FP32 softmax + hi/lo split P (8 warps x 2 heads, 32 lanes = 32 rows)
+        int resc = 0;   // (a head of this lane's raised its maximum past a tile already summed)
         for (int hj = 0; hj < 2; ++hj) {
             const int hh = warp * 2 + hj;
             const float sv = lane < nr ? S_mat[hh * kV7SkLdS + lane] * qf[hh] : -INFINITY;
@@ -930,13 +929,13 @@ __device__ __forceinline__ void v7_splitk_attention(const float* __restrict__ q,
                 resc_s[hh] = c;
                 L_s[hh] = L_s[hh] * c + psum;
                 M_s[hh] = m_new;
-                if (r0 > rb && c != 1.0f) any_resc_s = 1;
+                if (r0 > rb && c != 1.0f) resc = 1;
             }
         }
-        __syncthreads();
+        const int any_resc = __syncthreads_or(resc);
 
         // 4. Phase 3: Rescale O (only on tiles that raise max) + O += P * V on Volta Tensor Cores
-        if (any_resc_s != 0) {
+        if (any_resc != 0) {
             float* ts = S_tmp + warp * 256;
 #pragma unroll
             for (int f = 0; f < 4; ++f) {
@@ -1061,7 +1060,6 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
 
     __shared__ float qf[16], M_s[16], L_s[16], resc_s[16];
     __shared__ __half2 e2m1_pair[256];
-    __shared__ int any_resc_s;
 
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int hb = g * kV2Heads;
@@ -1214,10 +1212,10 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
             }
             wm::store_matrix_sync(S_tmp + warp * 256, acc, 16, wm::mem_row_major);
         }
-        if (tid == 0) any_resc_s = 0;
         __syncthreads();
 
         // 3. Phase 2: Reduce 8 k-slices + Online FP32 softmax -> FP16 Ph in ONE barrier (saves 1 CTA barrier/16 KV rows!)
+        int resc = 0;   // (this lane's head raised its maximum past a tile already summed)
         {
             const float s_val = (S_tmp[tid] + S_tmp[256 + tid]) + (S_tmp[512 + tid] + S_tmp[768 + tid]) +
                                 (S_tmp[1024 + tid] + S_tmp[1280 + tid]) + (S_tmp[1536 + tid] + S_tmp[1792 + tid]);
@@ -1236,13 +1234,13 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
                 resc_s[hh] = c;
                 L_s[hh] = L_s[hh] * c + psum;
                 M_s[hh] = m_new;
-                if (r0 > rb && c != 1.0f) any_resc_s = 1;
+                if (r0 > rb && c != 1.0f) resc = 1;
             }
         }
-        __syncthreads();
+        const int any_resc = __syncthreads_or(resc);
 
         // 4. Phase 3: Direct in-register O rescaling (ZERO SMEM round-trips!) + O += P * V (single-pass FP16 WMMA)
-        if (any_resc_s != 0) {
+        if (any_resc != 0) {
             float rc[8];
 #pragma unroll
             for (int k = 0; k < 8; ++k) rc[k] = resc_s[my_row[k]];
@@ -1380,7 +1378,6 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
 
     __shared__ float qf[16], M_s[16], L_s[16], resc_s[16];
     __shared__ __half2 e2m1_pair[256];
-    __shared__ int any_resc_s;
 
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int hb = g * kV2Heads;
@@ -1550,7 +1547,8 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
 
         // Issue next tile's global HBM2 loads now so their latency overlaps Q*K^T WMMA + Softmax + P*V WMMA!
         V8Raw<kRing> nxt;
-        if (r0 + kV7Fp16Br < re) v8_fetch(nxt, r0 + kV7Fp16Br + rr, re, n_win, wbase, ckv, sl, crow, rp);
+        const bool more = r0 + kV7Fp16Br < re;   // (the last tile fetches none: nxt holds nothing then, and is not read)
+        if (more) v8_fetch(nxt, r0 + kV7Fp16Br + rr, re, n_win, wbase, ckv, sl, crow, rp);
 
         // 2. Phase 1: S = Q * K^T (4 WMMAs/warp)
         {
@@ -1567,10 +1565,10 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
             }
             wm::store_matrix_sync(S_tmp + warp * 256, acc, 16, wm::mem_row_major);
         }
-        if (tid == 0) any_resc_s = 0;
         __syncthreads();
 
         // 3. Phase 2: Reduce 8 k-slices + Online FP32 softmax -> FP16 Ph
+        int resc = 0;   // (this lane's head raised its maximum past a tile already summed)
         {
             const float s_val = (S_tmp[tid] + S_tmp[256 + tid]) + (S_tmp[512 + tid] + S_tmp[768 + tid]) +
                                 (S_tmp[1024 + tid] + S_tmp[1280 + tid]) + (S_tmp[1536 + tid] + S_tmp[1792 + tid]);
@@ -1589,13 +1587,13 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
                 resc_s[hh] = c;
                 L_s[hh] = L_s[hh] * c + psum;
                 M_s[hh] = m_new;
-                if (r0 > rb && c != 1.0f) any_resc_s = 1;
+                if (r0 > rb && c != 1.0f) resc = 1;
             }
         }
-        __syncthreads();
+        const int any_resc = __syncthreads_or(resc);
 
         // 4. Phase 3: Direct in-register O rescaling + O += P * V
-        if (any_resc_s != 0) {
+        if (any_resc != 0) {
             float rc[8];
 #pragma unroll
             for (int k = 0; k < 8; ++k) rc[k] = resc_s[my_row[k]];
@@ -1616,7 +1614,7 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
             }
         }
         __syncthreads();
-        cur = nxt;
+        if (more) cur = nxt;
     }
 
     // 5. Epilogue

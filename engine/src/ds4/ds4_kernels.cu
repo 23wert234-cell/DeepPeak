@@ -2301,7 +2301,6 @@ __global__ void __launch_bounds__(512) compress_state_tail_kernel(const float* _
     }
 }
 
-// cpu-test]
 // ---------------------------------------------------------------- per-query sizes
 __device__ __forceinline__ void rows_at(const Rows& r, int t, int& n, int& k) {
     if (r.gen == 0) {
@@ -2319,6 +2318,7 @@ __device__ __forceinline__ void rows_at(const Rows& r, int t, int& n, int& k) {
     }
 }
 
+// cpu-test]
 // ---------------------------------------------------------------- the indexer
 // the same scores on the tensor cores (packed FP4 keys, hd 128, at most 32 heads), in integers: a key's 32 values are
 // E2M1 codes times a power of two, and so are a query head's (quant 3) - twice each code an integer of at most 12, so a
@@ -2825,6 +2825,7 @@ __global__ void __launch_bounds__(kThreads, 2) index_score_v7_wmma_kernel(
 // to int8 [-64, +64] (4x finer than sdot4's [-16, +16]), decodes 2 nibbles/lookup via 512B SMEM pair_lut, and runs
 // 32 heads x 8 __dp4a per group with 100% SMEM broadcast.  Wave 7: split 32 heads into 2x16-head passes so register
 // count drops from 184 (12.5% occ) to <=96 (2-4 blocks/SM = 25-50% occ on Volta), bit-identical to v7=2!
+// [cpu-test: index-v7
 __global__ void __launch_bounds__(128, 4) index_score_dp4a_v7_kernel(
     const float* __restrict__ q, const float* __restrict__ w, const uint8_t* __restrict__ kc, int n,
     const int* __restrict__ cand, int cand_stride, int blk, Rows lim, float* __restrict__ out, long long out_stride) {
@@ -2940,24 +2941,40 @@ __global__ void __launch_bounds__(128, 4) index_score_dp4a_v7_kernel(
 }
 
 // (Wave 9B, #59, TLLX_LIVE_index_v7=3) Register-only PRMT E2M1 decode (0 SMEM pair_lut bank conflicts) +
-// single-pass key decode across all 32 heads (2x fewer key decodes vs v7=2) + IEEE exponent shift. Bit-identical to v7=2!
-// [cpu-test: index-v7-3
+// single-pass key decode across all 32 heads (2x fewer key decodes vs v7=2) + IEEE exponent shift. Bit-identical to v7=2
+// (index_v7_check proves it on the GPU, codeword by codeword, before the mode is taken).
+// 0xff in byte i for a set sign bit of nibble i (bits 3, 7, 11, 15 of hw), one PRMT: its selectors' own top bit spreads
+// a byte's sign over the byte.  __byte_perm cannot: it keeps the selectors' low three bits and copies the bytes
+__device__ __forceinline__ uint32_t e2m1_sign_x4(uint32_t hw) {
+    const uint32_t hi = hw << 4;
+#if defined(__CUDA_ARCH__) && !defined(DS4_CUDA_CPU)
+    uint32_t r;
+    asm("prmt.b32 %0, %1, %2, 40332;" : "=r"(r) : "r"(hw), "r"(hi));   // (0x9d8c)
+    return r;
+#else
+    const uint64_t v = (uint64_t) hi << 32 | hw;   // (PTX's prmt.b32, as its manual writes it)
+    uint32_t r = 0;
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t sel = 0x9d8cu >> (4 * i) & 15u, b = (uint32_t) (v >> (8 * (sel & 7u))) & 255u;
+        r |= (sel & 8u ? (b & 128u ? 255u : 0u) : b) << (8 * i);
+    }
+    return r;
+#endif
+}
 __device__ __forceinline__ int32_t e2m1_prmt_x4(uint32_t hw) {
-#if defined(__CUDA_ARCH__)
     const uint32_t sel = hw & 0x7777u;
     const uint32_t pos = __byte_perm(0x03020100u, 0x0c080604u, sel);
     const uint32_t neg = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, sel);
-    const uint32_t msk = __byte_perm(hw, hw << 4, 0x9d8cu);
+    const uint32_t msk = e2m1_sign_x4(hw);
     return (int32_t) ((pos & ~msk) | (neg & msk));
-#else
-    static constexpr int8_t e2m1_i8[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
-    return (int32_t) (((uint32_t) (uint8_t) e2m1_i8[hw & 15u]) |
-                      (((uint32_t) (uint8_t) e2m1_i8[(hw >> 4) & 15u]) << 8) |
-                      (((uint32_t) (uint8_t) e2m1_i8[(hw >> 8) & 15u]) << 16) |
-                      (((uint32_t) (uint8_t) e2m1_i8[(hw >> 12) & 15u]) << 24));
-#endif
 }
-// cpu-test]
+// (index_v7_check) every codeword's four values
+__global__ void index_codes_kernel(uint32_t* __restrict__ out) {
+    pdl_wait();
+    pdl_trigger();
+    const uint32_t hw = blockIdx.x * blockDim.x + threadIdx.x;
+    if (hw < 65536u) out[hw] = (uint32_t) e2m1_prmt_x4(hw);
+}
 __global__ void __launch_bounds__(128, 4) index_score_dp4a_v7_3_kernel(
     const float* __restrict__ q, const float* __restrict__ w, const uint8_t* __restrict__ kc, int n,
     const int* __restrict__ cand, int cand_stride, int blk, Rows lim, float* __restrict__ out, long long out_stride) {
@@ -3059,8 +3076,10 @@ __global__ void __launch_bounds__(128, 4) index_score_dp4a_v7_3_kernel(
     for (int h = 0; h < 32; ++h) s += fmaxf(acc[h], 0.0f) * ws[h];
     out[(long long) t * out_stride + gi] = s;
 }
+// cpu-test]
 #endif
 
+// [cpu-test: index-ref
 template <int HD, int KF>
 __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __restrict__ q, const float* __restrict__ w,
                                                                const uint8_t* __restrict__ kc,
@@ -3071,7 +3090,11 @@ __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __re
                                                                long long out_stride) {
     pdl_wait();
     pdl_trigger();
+#if defined(DS4_CUDA_CPU)
+    float* const qs = (float*) cuda_cpu::smem();
+#else
     extern __shared__ float qs[];   // heads * HD, then heads weights
+#endif
     const int t = blockIdx.y;
     const uint8_t* const kb = use_rows ? (const uint8_t*) k_rows.p[t] : kc;   // (#1743: a row's keys, by value)
     for (int i = threadIdx.x; i < heads * HD; i += blockDim.x) qs[i] = q[(size_t) t * heads * HD + i];
@@ -3128,6 +3151,7 @@ __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __re
     }
     o[i] = s;
 }
+// cpu-test]
 
 #if defined(MAYA_USE_HIP)
 template <int HD>
@@ -7787,6 +7811,14 @@ void compress_win(const float* kv, const float* score, float* kv_state, float* s
 }
 // cpu-test]
 
+// [cpu-test: index-ref-host
+void index_score_ref(const float* q, const float* w, const void* k, int heads, int T, int n, const int* cand, int cand_stride,
+                     int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s) {
+    pdl_launch(index_score_kernel<128, kKvFp4p>, dim3(cdiv(n, kThreads), T), kThreads, (size_t) (heads * 128 + heads) * sizeof(float),
+               s, q, w, (const uint8_t*) k, KeyRows{}, 0, heads, n, cand, cand_stride, blk, lim, out, out_stride);
+}
+// cpu-test]
+
 static std::atomic<int> g_index_v7{0};
 void index_v7_set(int mode) { g_index_v7.store(mode < 0 ? 0 : mode > 3 ? 3 : mode, std::memory_order_relaxed); }
 
@@ -9774,19 +9806,26 @@ bool tiers_check(int dev, cudaStream_t s, std::string& err) {
     return good;
 }
 
+// (the checks' packed compressed rows, and a full selection out of them: with the window's 128 rows, 640 over 16 splits
+//  are 40 a split - three tiles of the FP16 kernels' 16, so a tile after the first raises a head's maximum)
+constexpr int kCheckRows = 256, kCheckSel = 512;
+
 bool direct_ring_check(int dev, cudaStream_t s, int heads, int sel_stride, const AttnScratch& scr, std::string& err) {
     const OnDevice on(dev);
-    constexpr int n = 128, d = 512, kRows = 256;
+    constexpr int n = 128, d = 512, kRows = kCheckRows;
     const size_t rb = kv_row_bytes(kKvFp8, d), cb = kv_row_bytes(kKvFp4, d);
     const float scale = 1.0f / std::sqrt((float) d);
     struct Case {
         int runs, T[2];
         long long p0[2];
         bool backup;
+        int sel = 0;   // (the selected rows of every query; 0: some more a row)
     };
-    // (a full ring, its end inside the window, a young one, one row without backups, two conversations)
+    // (a full ring, its end inside the window, a young one, one row without backups, two conversations; a full
+    //  selection: 512 rows and the window's 128, several tiles a split)
     const Case cases[] = {{1, {1, 0}, {4096, 0}, false}, {1, {3, 0}, {1021, 0}, true}, {1, {6, 0}, {125, 0}, true},
-                          {1, {2, 0}, {40, 0}, true},    {2, {3, 2}, {5000, 126}, true}};
+                          {1, {2, 0}, {40, 0}, true},    {2, {3, 2}, {5000, 126}, true},
+                          {1, {3, 0}, {4096, 0}, true, kCheckSel}, {2, {1, 1}, {4096, 1021}, true, kCheckSel}};
     int ran = 0;
     for (const Case& c : cases) {
         const int T = c.T[0] + c.T[1];
@@ -9825,7 +9864,7 @@ bool direct_ring_check(int dev, cudaStream_t s, int heads, int sel_stride, const
                     const int first = (int) std::max<long long>(n - c.p0[u], v + 1);
                     a.win0[row] = (k ? 0 : r.e0[u]) + first;
                     a.nwin[row] = n + v - first + 1;
-                    a.nsel[row] = std::min(sel_stride, 32 * row + 7);
+                    a.nsel[row] = std::min(sel_stride, c.sel > 0 ? c.sel : 32 * row + 7);
                     ck.ckv[row] = t.at<uint8_t>(ckv, k);
                     rw.ring[row] = r.ring[u], rw.bak[row] = r.bak[u], rw.at[row] = (int) (c.p0[u] % n), rw.rep[row] = c.T[u];
                 }
@@ -9858,93 +9897,6 @@ bool direct_ring_check(int dev, cudaStream_t s, int heads, int sel_stride, const
             return false;
         }
         ++ran;
-    }
-    // Verify mode >= 2 numerically against FP32 mode 1 on realistic large logits + positive attention sinks
-    // (and include a high UE8M0 scale row in the ring to catch FP16 scale overflow / NaN).
-    const int orig_mode = g_sparse_v2_mode.load(std::memory_order_relaxed);
-    if (ran > 0 && on.ok && orig_mode >= 2 && sparse_v2_takes(3, heads, &scr)) {
-        struct ModeRestore {
-            int m;
-            ~ModeRestore() { g_sparse_v2_mode.store(m, std::memory_order_relaxed); }
-        } restore{orig_mode};
-        const int T = 3;
-        const long long p0 = 1021;
-        Twins t(s, 0x9e3779b9u);
-        const int x = t.floats((size_t) T * d, 3.0f, false), q = t.floats((size_t) T * heads * d, 1.5f),
-                  w = t.floats(d, 1.0f), out = t.floats((size_t) T * heads * d, 0.0f, true);
-        const int sink = t.add<float>((size_t) heads, false, [&] { return 10.0f + 4.0f * t.noise(1.0f); });
-        int e = 0, i = 0, j = 0;
-        const int fr = t.add<float>(32, false, [&] { return rope_freq(e++, 32); });
-        const int ring = t.add<uint8_t>((size_t) n * rb, false, [&] {
-            const int idx = i++;
-            const size_t row = (size_t) idx / rb, at = (size_t) idx % rb;
-            const uint8_t v = (uint8_t) t.bits();
-            // Row 17 exercises UE8M0 scale 139 with zero/tiny E4M3 codes (finite in FP32/FP16, NaN if kh overflows FP16).
-            if (row == 17) return at >= (size_t) d ? (uint8_t) 139 : (at & 3) == 0 ? (uint8_t) 0x00 : (uint8_t) 0x08;
-            return at >= (size_t) d ? (uint8_t) (112 + v % 9) : (v & 127) == 127 ? (uint8_t) 0 : v;
-        });
-        const int bak = t.add<uint8_t>((size_t) kWin * rb, false, [] { return (uint8_t) 0; });
-        const int ext = t.add<uint16_t>((size_t) (n + T) * d, false, [] { return (uint16_t) 0; });
-        const int ckv = t.add<uint8_t>((size_t) kRows * cb, false, [&] {
-            const size_t at = (size_t) j++ % cb;
-            const uint8_t v = (uint8_t) t.bits();
-            return at >= (size_t) d / 2 ? (uint8_t) (0x28 + v % 12) : v;
-        });
-        const int sel = t.add<int>((size_t) T * sel_stride, false, [&] { return (int) (t.bits() % (uint32_t) kRows); });
-        for (int k = 0; k < 2 && t.ok(); ++k) {
-            AttnRows a{};
-            RingWin rw;
-            rw.n = n;
-            for (int v = 0; v < T; ++v) {
-                const int first = (int) std::max<long long>(n - p0, v + 1);
-                a.win0[v] = first;
-                a.nwin[v] = n + v - first + 1;
-                a.nsel[v] = std::min(sel_stride, 32 * v + 16);
-                rw.ring[v] = t.at<uint8_t>(ring, k);
-                rw.bak[v] = t.at<uint8_t>(bak, k);
-                rw.at[v] = (int) (p0 % n);
-                rw.rep[v] = T;
-            }
-            Finish f;
-            f.w = t.at<float>(w, k), f.rd = 64, f.freqs = t.at<float>(fr, k), f.quant = 1, f.dst_stride = d;
-            f.pos = (int) p0, f.dst = t.at<uint16_t>(ext, k) + (size_t) n * d;
-            g_sparse_v2_mode.store(k == 0 ? 1 : orig_mode, std::memory_order_relaxed);
-            bool took = kv_rows(t.at<uint8_t>(ring, k), t.at<uint16_t>(ext, k), p0, n, d, t.at<float>(x, k), T, d, d, f,
-                                t.at<uint8_t>(bak, k), s, nullptr, 0, 0, nullptr, k == 1);
-            took = took && v2_launch(t.at<float>(q, k), t.at<uint16_t>(ext, k), t.at<uint8_t>(ckv, k), t.at<int>(sel, k),
-                                     sel_stride, a, t.at<float>(sink, k), heads, d, T, scale, t.at<float>(out, k), s, &scr,
-                                     nullptr, nullptr, k ? &rw : nullptr);
-            if (!took) {
-                err = "CUDA" + std::to_string(dev) + ": sparse v2 mode " + std::to_string(orig_mode) + " FP32 parity launch failed";
-                return false;
-            }
-        }
-        const size_t n_out = (size_t) T * heads * d;
-        std::vector<float> ref(n_out), got(n_out);
-        if (!t.ok() ||
-            cudaMemcpyAsync(ref.data(), t.at<float>(out, 0), n_out * sizeof(float), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
-            cudaMemcpyAsync(got.data(), t.at<float>(out, 1), n_out * sizeof(float), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
-            cudaStreamSynchronize(s) != cudaSuccess) {
-            err = "CUDA" + std::to_string(dev) + ": sparse v2 mode " + std::to_string(orig_mode) + " FP32 parity copy failed";
-            return false;
-        }
-        float max_abs = 0.0f, max_ref = 0.0f;
-        bool finite = true;
-        for (size_t idx = 0; idx < n_out; ++idx) {
-            if (!std::isfinite(got[idx]) || !std::isfinite(ref[idx])) {
-                finite = false;
-                break;
-            }
-            max_abs = std::max(max_abs, std::fabs(got[idx] - ref[idx]));
-            max_ref = std::max(max_ref, std::fabs(ref[idx]));
-        }
-        const float rel_tol = orig_mode == 2 ? 1e-4f : orig_mode == 3 ? 2e-3f : 2.5e-2f;
-        const float tol = rel_tol * std::max(1.0f, max_ref);
-        if (!finite || max_abs > tol) {
-            err = "CUDA" + std::to_string(dev) + " sparse v2 mode " + std::to_string(orig_mode) +
-                  " vs FP32 ref: " + (finite ? ("max_abs=" + std::to_string(max_abs) + " > tol=" + std::to_string(tol)) : "non-finite output");
-            return false;
-        }
     }
     if (ran == 0) err = "CUDA" + std::to_string(dev) + (on.ok ? ": sparse v2 takes no window here" : ": no device");
     return ran > 0;
@@ -10110,9 +10062,181 @@ bool route_group_check(int dev, cudaStream_t s, int dim, float route_scale, unsi
     }
     return true;
 }
+// The mode sparse v2 is set to (2 and up) against mode 1's FP32, on large logits, positive attention sinks and a ring
+// row of a scale that overflows FP16: out of the window buffer and out of the rings, a few selected rows and a full
+// selection.  true: within the mode's tolerance, or mode 1, or no window here takes sparse v2
+bool sparse_v2_check(int dev, cudaStream_t s, int heads, int sel_stride, const AttnScratch& scr, std::string& err) {
+    const OnDevice on(dev);
+    err.clear();
+    if (!on.ok) return err = "CUDA" + std::to_string(dev) + ": no device", false;
+    constexpr int n = 128, d = 512, kRows = kCheckRows, T = 3;
+    constexpr long long p0 = 1021;
+    const size_t rb = kv_row_bytes(kKvFp8, d), cb = kv_row_bytes(kKvFp4, d);
+    const float scale = 1.0f / std::sqrt((float) d);
+    const int orig_mode = g_sparse_v2_mode.load(std::memory_order_relaxed);
+    if (orig_mode < 2 || !sparse_v2_takes(T, heads, &scr)) return true;
+    struct ModeRestore {
+        int m;
+        ~ModeRestore() { g_sparse_v2_mode.store(m, std::memory_order_relaxed); }
+    } restore{orig_mode};
+    for (int form = 0; form < 4; ++form) {
+        const bool ring = form & 1, full = form & 2;
+        Twins t(s, 0x9e3779b9u);
+        const int x = t.floats((size_t) T * d, 3.0f, false), q = t.floats((size_t) T * heads * d, 1.5f),
+                  w = t.floats(d, 1.0f), out = t.floats((size_t) T * heads * d, 0.0f, true);
+        const int sink = t.add<float>((size_t) heads, false, [&] { return 10.0f + 4.0f * t.noise(1.0f); });
+        int e = 0, i = 0, j = 0;
+        const int fr = t.add<float>(32, false, [&] { return rope_freq(e++, 32); });
+        const int rows = t.add<uint8_t>((size_t) n * rb, false, [&] {
+            const int idx = i++;
+            const size_t row = (size_t) idx / rb, at = (size_t) idx % rb;
+            const uint8_t v = (uint8_t) t.bits();
+            // Row 17 exercises UE8M0 scale 139 with zero/tiny E4M3 codes (finite in FP32/FP16, NaN if kh overflows FP16).
+            if (row == 17) return at >= (size_t) d ? (uint8_t) 139 : (at & 3) == 0 ? (uint8_t) 0x00 : (uint8_t) 0x08;
+            return at >= (size_t) d ? (uint8_t) (112 + v % 9) : (v & 127) == 127 ? (uint8_t) 0 : v;
+        });
+        const int bak = t.add<uint8_t>((size_t) kWin * rb, false, [] { return (uint8_t) 0; });
+        const int ext = t.add<uint16_t>((size_t) (n + T) * d, false, [] { return (uint16_t) 0; });
+        const int ckv = t.add<uint8_t>((size_t) kRows * cb, false, [&] {
+            const size_t at = (size_t) j++ % cb;
+            const uint8_t v = (uint8_t) t.bits();
+            return at >= (size_t) d / 2 ? (uint8_t) (0x28 + v % 12) : v;
+        });
+        const int sel = t.add<int>((size_t) T * sel_stride, false, [&] { return (int) (t.bits() % (uint32_t) kRows); });
+        for (int k = 0; k < 2 && t.ok(); ++k) {
+            AttnRows a{};
+            RingWin rw;
+            rw.n = n;
+            for (int v = 0; v < T; ++v) {
+                const int first = (int) std::max<long long>(n - p0, v + 1);
+                a.win0[v] = first;
+                a.nwin[v] = n + v - first + 1;
+                a.nsel[v] = std::min(sel_stride, full ? kCheckSel : 32 * v + 16);
+                rw.ring[v] = t.at<uint8_t>(rows, k);
+                rw.bak[v] = t.at<uint8_t>(bak, k);
+                rw.at[v] = (int) (p0 % n);
+                rw.rep[v] = T;
+            }
+            Finish f;
+            f.w = t.at<float>(w, k), f.rd = 64, f.freqs = t.at<float>(fr, k), f.quant = 1, f.dst_stride = d;
+            f.pos = (int) p0, f.dst = t.at<uint16_t>(ext, k) + (size_t) n * d;
+            g_sparse_v2_mode.store(k == 0 ? 1 : orig_mode, std::memory_order_relaxed);
+            bool took = kv_rows(t.at<uint8_t>(rows, k), t.at<uint16_t>(ext, k), p0, n, d, t.at<float>(x, k), T, d, d, f,
+                                t.at<uint8_t>(bak, k), s, nullptr, 0, 0, nullptr, k == 1 && ring);
+            took = took && v2_launch(t.at<float>(q, k), t.at<uint16_t>(ext, k), t.at<uint8_t>(ckv, k), t.at<int>(sel, k),
+                                     sel_stride, a, t.at<float>(sink, k), heads, d, T, scale, t.at<float>(out, k), s, &scr,
+                                     nullptr, nullptr, k && ring ? &rw : nullptr);
+            if (!took) {
+                err = "CUDA" + std::to_string(dev) + ": sparse v2 mode " + std::to_string(orig_mode) + " FP32 parity launch failed";
+                return false;
+            }
+        }
+        const size_t n_out = (size_t) T * heads * d;
+        std::vector<float> ref(n_out), got(n_out);
+        if (!t.ok() ||
+            cudaMemcpyAsync(ref.data(), t.at<float>(out, 0), n_out * sizeof(float), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+            cudaMemcpyAsync(got.data(), t.at<float>(out, 1), n_out * sizeof(float), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+            cudaStreamSynchronize(s) != cudaSuccess) {
+            err = "CUDA" + std::to_string(dev) + ": sparse v2 mode " + std::to_string(orig_mode) + " FP32 parity copy failed";
+            return false;
+        }
+        float max_abs = 0.0f, max_ref = 0.0f;
+        bool finite = true;
+        for (size_t idx = 0; idx < n_out; ++idx) {
+            if (!std::isfinite(got[idx]) || !std::isfinite(ref[idx])) {
+                finite = false;
+                break;
+            }
+            max_abs = std::max(max_abs, std::fabs(got[idx] - ref[idx]));
+            max_ref = std::max(max_ref, std::fabs(ref[idx]));
+        }
+        const float rel_tol = orig_mode == 2 ? 1e-4f : orig_mode == 3 ? 2e-3f : 2.5e-2f;
+        const float tol = rel_tol * std::max(1.0f, max_ref);
+        if (!finite || max_abs > tol) {
+            err = "CUDA" + std::to_string(dev) + " sparse v2 mode " + std::to_string(orig_mode) +
+                  (ring ? ", the rings" : ", the window buffer") + (full ? ", a full selection" : "") + " vs FP32 ref: " + (finite ? ("max_abs=" + std::to_string(max_abs) + " > tol=" + std::to_string(tol)) : "non-finite output");
+            return false;
+        }
+    }
+    return true;
+}
+
+// TLLX_LIVE_index_v7=3 before it is used: every FP4 codeword's four values against E2M1's definition, then its scores
+// against mode 2's bit for bit and against the FP32 kernel's (never the mode that is switched on)
+bool index_v7_check(int dev, cudaStream_t s, std::string& err) {
+    const OnDevice on(dev);
+    const std::string at = "CUDA" + std::to_string(dev);
+    err.clear();
+    if (!on.ok) return err = at + ": no device", false;
+    constexpr int kCodes = 65536, T = 3, heads = 32, hd = 128, n = 300, blk = 8, kCand = 24, kKeys = 400;
+    Twins t(s);
+    const int codes = t.add<uint32_t>(kCodes, false, [] { return 0xdeadbeefu; });
+    // (a query head's 32 values as its finish leaves them: E2M1 values, times a power of two; a zero group now and then)
+    int i = 0;
+    float ks = 1.0f;
+    const auto e2m1 = [&](uint32_t c) {
+        constexpr float mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+        return c & 8u ? -mag[c & 7u] : mag[c & 7u];
+    };
+    const int q = t.add<float>((size_t) T * heads * hd, false, [&] {
+        if (i++ % 32 == 0) ks = t.bits() % 23 == 0 ? 0.0f : std::ldexp(1.0f, (int) (t.bits() % 9u) - 6);
+        return e2m1(t.bits() & 15u) * ks;
+    });
+    const int w = t.add<float>((size_t) T * 64, false, [&] { return 0.01f + std::fabs(t.noise(0.05f)); });
+    constexpr size_t kb = kv_row_bytes(kKvFp4p, hd);
+    size_t j = 0;
+    const int keys = t.add<uint8_t>((size_t) kKeys * kb, false, [&] {   // (codes, then a scale a group; one never written)
+        const size_t o = j++ % kb;
+        const uint32_t r = t.bits();
+        return (uint8_t) (o < (size_t) hd / 2 ? r : r % 31 == 0 ? 0u : 120u + r % 14u);
+    });
+    const int cand = t.add<int>((size_t) T * kCand, false, [&] { return (int) (t.bits() % (uint32_t) (kKeys / blk)); });
+    const int out = t.floats((size_t) 2 * T * n, 0.0f, true), ref = t.floats((size_t) 2 * T * n, 0.0f);
+    if (!t.ok()) return err = at + ": no memory for the check, or a call failed", false;
+    pdl_launch(index_codes_kernel, kCodes / kThreads, kThreads, 0, s, t.at<uint32_t>(codes, 0));
+    const float *qk = t.at<float>(q, 0), *wk = t.at<float>(w, 0);
+    const uint8_t* const kk = t.at<uint8_t>(keys, 0);
+    for (int c = 0; c < 2; ++c) {   // (all positions, then candidate blocks; the queries see different lengths)
+        Rows lim;
+        for (int r = 0; r < T; ++r) lim.n[r] = c ? kKeys - 30 * r : n - 77 * r, lim.k[r] = kCand - 7 * r;
+        const int* const cd = c ? t.at<int>(cand, 0) : nullptr;
+        const int m = c ? kCand * blk : n, st = c ? kCand : 0;
+        const size_t to = (size_t) c * T * n;
+        const dim3 grid(cdiv(m, 128), T);
+        pdl_launch(index_score_dp4a_v7_kernel, grid, 128, 0, s, qk, wk, kk, m, cd, st, blk, lim, t.at<float>(out, 0) + to, n);
+        pdl_launch(index_score_dp4a_v7_3_kernel, grid, 128, 0, s, qk, wk, kk, m, cd, st, blk, lim, t.at<float>(out, 1) + to, n);
+        index_score_ref(qk, wk, kk, heads, T, m, cd, st, blk, lim, t.at<float>(ref, 0) + to, n, s);
+    }
+    std::vector<uint32_t> got(kCodes);
+    std::vector<float> a((size_t) 2 * T * n), b(a.size());
+    if (cudaMemcpyAsync(got.data(), t.at<uint32_t>(codes, 0), kCodes * sizeof(uint32_t), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaMemcpyAsync(a.data(), t.at<float>(out, 1), a.size() * sizeof(float), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaMemcpyAsync(b.data(), t.at<float>(ref, 0), b.size() * sizeof(float), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaStreamSynchronize(s) != cudaSuccess)
+        return err = at + ": a launch or a copy failed", false;
+    int off = 0;
+    for (uint32_t hw = 0; hw < (uint32_t) kCodes; ++hw) {
+        uint32_t want = 0;
+        for (int k = 0; k < 4; ++k) want |= (uint32_t) (uint8_t) (int8_t) (2.0f * e2m1(hw >> (4 * k) & 15u)) << (8 * k);
+        off += got[hw] != want;
+    }
+    if (off > 0) return err = at + ": " + std::to_string(off) + " of 65536 codewords decoded wrong", false;
+    if (!t.same()) return err = at + (t.ok() ? ": other bits than mode 2's" : ": a call failed"), false;
+    for (size_t r = 0; r < (size_t) 2 * T; ++r) {
+        float most = 0.0f, worst = 0.0f;
+        for (size_t k = r * n; k < (r + 1) * n; ++k) {
+            if (std::isfinite(a[k]) != std::isfinite(b[k])) return err = at + ": other positions than the FP32 kernel's", false;
+            if (std::isfinite(b[k])) most = std::max(most, std::fabs(b[k])), worst = std::max(worst, std::fabs(a[k] - b[k]));
+        }
+        if (!(worst <= 1e-5f * most)) return err = at + ": " + std::to_string(worst) + " off the FP32 kernel's scores of " + std::to_string(most), false;
+    }
+    return true;
+}
 // cpu-test]
 #else
 bool tiers_check(int, cudaStream_t, std::string&) { return true; }
+bool sparse_v2_check(int, cudaStream_t, int, int, const AttnScratch&, std::string&) { return true; }
+bool index_v7_check(int, cudaStream_t, std::string& err) { return err = "CUDA only", false; }
 bool direct_ring_check(int, cudaStream_t, int, int, const AttnScratch&, std::string& err) { return err = "CUDA only", false; }
 bool ar2_one_check(const int*, const cudaStream_t*, int, std::string& err) { return err = "CUDA only", false; }
 bool route_group_check(int, cudaStream_t, int, float, unsigned*, GroupLaunch, std::string& err) { return err = "CUDA only", false; }

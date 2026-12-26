@@ -310,6 +310,16 @@ inline float h2f(uint16_t h) {
 
 // ---- synchronisation
 inline void __syncthreads() { ::cuda_cpu::sync_block(); }
+inline int __syncthreads_or(int on) {   // (its own word: read by all, then cleared, a barrier between each)
+    static thread_local int any = 0;
+    if (on) any = 1;
+    ::cuda_cpu::sync_block();
+    const int r = any;
+    ::cuda_cpu::sync_block();
+    any = 0;
+    ::cuda_cpu::sync_block();
+    return r;
+}
 inline void __syncwarp(unsigned = 0xffffffffu) { ::cuda_cpu::sync_warp(); }
 inline void __threadfence() { std::atomic_thread_fence(std::memory_order_seq_cst); }
 inline void __threadfence_system() { std::atomic_thread_fence(std::memory_order_seq_cst); }
