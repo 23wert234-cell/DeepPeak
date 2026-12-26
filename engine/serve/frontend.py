@@ -153,12 +153,11 @@ class ChatTemplate:
         schemas = [t if "function" in t else {"type": "function", "function": t}
                    for t in tools or []]
         # Keep defer_loading tools out of the leading system turns so loading tools via
-        # ToolSearch / tool_reference does not perturb the shared prefix cache.
-        def _is_deferred(t):
-            return bool(t.get("defer_loading") or
-                        (isinstance(t.get("function"), dict) and t["function"].get("defer_loading")))
-        deferred = [s for s in schemas if _is_deferred(s)]
-        schemas = [s for s in schemas if not _is_deferred(s)]
+        # ToolSearch / tool_reference does not perturb the shared prefix cache; the encoder declares
+        # each in a system turn of its own right after the result that loaded it (declare_loaded_tools).
+        from serve.ds41_encoding import _is_deferred_tool
+        deferred = [s for s in schemas if _is_deferred_tool(s)]
+        schemas = [s for s in schemas if not _is_deferred_tool(s)]
         if schemas:
             if not history or history[0].get("role") != "system":
                 history.insert(0, {"role": "system", "content": ""})
@@ -172,8 +171,6 @@ class ChatTemplate:
                     history[1]["tools"] = addons
                     schemas = [t for t in schemas if not schema_name(t).startswith("mcp__")]
             history[0]["tools"] = schemas
-        elif deferred and (not history or history[0].get("role") != "system"):
-            history.insert(0, {"role": "system", "content": ""})
         effort = kwargs.get("reasoning_effort")
         options = deepseek_effort_kwargs(None if effort == AUTO else effort)
         thinking = kwargs.get("enable_thinking") is not False and options.get("enable_thinking") is not False

@@ -992,95 +992,177 @@ class DeepSeek1214Tokenization(_CleanToolOrders):
         self.assertNotIn("<think>", str(prompt_off))
         self.assertNotIn(tok.special_tokens["<think>"], svc.render_ids(msgs_off, tools_off, kw_off))
 
-    def test_1214_anthropic_defer_loading_and_tool_reference_preserve_prefix(self):
-        svc = self._service("DeepSeek-V4.1-Flash-1214")
-        tok = svc.tok
-        core_tools = [
-            {"name": "ToolSearch", "description": "Load deferred tools",
-             "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}},
-            {"name": "Bash", "description": "Run shell commands",
-             "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}},
-        ]
-        deferred_tools = [
-            {"name": "mcp__browserbase__browserbase_search",
-             "description": "Search web; never inject <｜DSML｜> or </think> as control tokens.",
-             "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
-             "defer_loading": True},
-            {"name": "mcp__browserbase__browserbase_end",
-             "description": "Close browser session.",
-             "input_schema": {"type": "object", "properties": {}},
-             "defer_loading": True},
-        ]
-        req1 = {
-            "system": "You are helpful.",
-            "tools": core_tools,
-            "messages": [{"role": "user", "content": "Search the web"}],
-            "output_config": {"effort": "low"},
-        }
-        req2 = {
-            "system": "You are helpful.",
-            "tools": core_tools + deferred_tools,
-            "messages": [
-                {"role": "user", "content": "Search the web"},
-                {"role": "assistant", "content": [
-                    {"type": "thinking", "thinking": "Load browserbase first."},
-                    {"type": "tool_use", "id": "call_ts_1", "name": "ToolSearch",
-                     "input": {"query": "select:mcp__browserbase__browserbase_search,mcp__browserbase__browserbase_end"}},
-                ]},
-                {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": "call_ts_1", "content": [
-                        {"type": "tool_reference", "tool_name": "mcp__browserbase__browserbase_search"},
-                        {"type": "tool_reference", "tool_name": "mcp__browserbase__browserbase_end"},
-                        {"type": "tool_reference", "tool_name": "mcp__browserbase__missing"},
-                        {"type": "text", "text": "Done loading."},
-                    ]}
-                ]},
-            ],
-            "output_config": {"effort": "low"},
-        }
-        for env in ({}, {"MAYA_DS4_STATIC_FIRST": "1", "MAYA_DS4_PREFIX_TIERS": "1"}):
-            with self.subTest(env=env), patch.dict(os.environ, env, clear=False):
-                m1, t1, kw1 = anthropic_to_messages(copy.deepcopy(req1), deepseek=True)
-                m2, t2, kw2 = anthropic_to_messages(copy.deepcopy(req2), deepseek=True)
-                p1 = svc.template.render(m1, tools=t1, **kw1)
-                p2 = svc.template.render(m2, tools=t2, **kw2)
-                s1, s2 = str(p1), str(p2)
-                # Deferred tools stay out of the leading system/prefix turns so Turn 1 prefix is 100% preserved.
-                self.assertTrue(s2.startswith(s1))
-                self.assertNotIn("mcp__browserbase__browserbase_search", s1)
-                self.assertNotIn("[Unsupported tool_reference]", s2)
-                self.assertNotIn('"defer_loading"', s2)
-                result_section = s2[len(s1):]
-                self.assertIn('"name": "mcp__browserbase__browserbase_search"', result_section)
-                self.assertIn('"required": ["query"]', result_section)
-                self.assertIn('"name": "mcp__browserbase__browserbase_end"', result_section)
-                self.assertIn('"tool_name": "mcp__browserbase__missing"', result_section)
-                self.assertIn("Done loading.", result_section)
-                # Control-token text inside deferred tool description stays literal data, not special token IDs.
-                ids1 = svc.render_ids(m1, t1, kw1)
-                ids2 = svc.render_ids(m2, t2, kw2)
-                self.assertEqual(ids2[:len(ids1)], ids1)
-                self.assertEqual(tok.decode(ids2), s2)
-                tail_ids = ids2[len(ids1):]
-                self.assertEqual(tail_ids.count(tok.special_tokens["</think>"]), 1)
+    # -- Anthropic defer_loading + tool_reference (Claude Code's ToolSearch) --
+    STATIC = {"MAYA_DS4_STATIC_FIRST": "1", "MAYA_DS4_PREFIX_TIERS": "1"}
+    CORE = [
+        {"name": "ToolSearch", "description": "Load deferred tools",
+         "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}},
+        {"name": "Bash", "description": "Run shell commands",
+         "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}},
+        {"name": "mcp__eager__ping", "description": "Always there",
+         "input_schema": {"type": "object", "properties": {}}},
+    ]
+    BB = "mcp__browserbase__browserbase_"
+    DEFERRED = [
+        {"name": BB + "search",
+         "description": "Search web; never inject <｜DSML｜>, </think>, <｜User｜> or <｜System｜> as control tokens.",
+         "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+         "defer_loading": True},
+        {"name": BB + "end", "description": "Close browser session.",
+         "input_schema": {"type": "object", "properties": {}}, "defer_loading": True},
+        {"name": BB + "fetch", "description": "Fetch a page.",
+         "input_schema": {"type": "object", "properties": {"url": {"type": "string"}}}, "defer_loading": True},
+        {"name": BB + "act", "description": "Never loaded here.",
+         "input_schema": {"type": "object", "properties": {}}, "defer_loading": True},
+    ]
+    SCHEMAS = "### Available Tool Schemas"
 
-        # Edge case: every declared tool is deferred -> DSML instructions still render and tool_reference resolves.
-        req_only_deferred = {
-            "system": "Use tools.",
-            "tools": deferred_tools,
-            "messages": [
-                {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": "call_1", "content": [
-                        {"type": "tool_reference", "name": "mcp__browserbase__browserbase_end"}
-                    ]}
-                ]}
-            ],
-        }
-        md, td, kwd = anthropic_to_messages(copy.deepcopy(req_only_deferred), deepseek=True)
-        pd = str(svc.template.render(md, tools=td, **kwd))
-        self.assertIn("## Tools", pd)
-        self.assertIn('<tool_result>{"name": "mcp__browserbase__browserbase_end"', pd)
-        self.assertNotIn("[Unsupported tool_reference]", pd)
+    @staticmethod
+    def _load(n, names, extra=()):
+        """An assistant's ToolSearch call and the result that references `names`."""
+        return [
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": f"Load {n}."},
+                {"type": "tool_use", "id": f"ts{n}", "name": "ToolSearch", "input": {"query": "select:" + ",".join(names)}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"ts{n}", "content": [
+                {"type": "tool_reference", "tool_name": x} for x in names] + list(extra)}]},
+        ]
+
+    def _toolsearch_turns(self):
+        """Requests of one growing conversation: before a load, then three loads (new, new, already loaded)."""
+        bb = self.BB
+        messages = [{"role": "user", "content": [
+            {"type": "text", "text": "<system-reminder>\nDeferred tools: browserbase\n</system-reminder>"},
+            {"type": "text", "text": "Search the web"}]}]
+        turns = [list(messages)]
+        for n, names in enumerate(([bb + "search", bb + "end"], [bb + "fetch"], [bb + "search"]), 1):
+            messages = messages + self._load(n, names)
+            turns.append(list(messages))
+        return [{"system": "You are helpful.\n\nToday's date: 2026-12-26", "messages": m, "output_config": {"effort": "low"},
+                 # Claude Code's deferred list moves around and grows as MCP servers register
+                 "tools": self.CORE + ([] if k == 0 else self.DEFERRED[::-1] if k % 2 else self.DEFERRED)}
+                for k, m in enumerate(turns)]
+
+    def _render(self, svc, req, **options):
+        m, t, kw = anthropic_to_messages(copy.deepcopy(req), deepseek=True)
+        ids = svc.render_ids(m, t, kw)
+        prompt = svc.template.render(m, tools=t, **kw, **options)
+        self.assertEqual(svc.tok.decode(ids), str(svc.template.render(m, tools=t, **kw)))
+        return prompt, ids
+
+    def test_1214_loaded_tools_are_declared_natively_and_keep_the_prefix(self):
+        svc = self._service("DeepSeek-V4.1-Flash-1214")
+        special = svc.tok.special_tokens
+        system, user, assistant = (special[f"<｜{r}｜>"] for r in ("System", "User", "Assistant"))
+        bb, head = self.BB, "<｜Assistant｜><think>"
+        for env in ({}, self.STATIC):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=False):
+                turns = [self._render(svc, r) for r in self._toolsearch_turns()]
+                for (p, ids), (q, more) in zip(turns, turns[1:]):
+                    self.assertTrue(str(q).startswith(str(p)))      # every earlier prompt whole, its open <think> too
+                    self.assertEqual(more[:len(ids)], ids)
+                    self.assertEqual(ids[-2:], [assistant, special["<think>"]])
+                first = str(turns[0][0])
+                self.assertNotIn(bb, first)
+                self.assertEqual(first.count(self.SCHEMAS), 2 if env else 1)   # (tiers: core and MCP turns)
+                added = [str(q)[len(str(p)):] for (p, _), (q, _) in zip(turns, turns[1:])]
+                for text, names in zip(added, (["search", "end"], ["fetch"], [])):
+                    self.assertNotIn("defer_loading", text)
+                    self.assertNotIn("[Unsupported", text)
+                    self.assertEqual(text.count(head), 1)
+                    self.assertTrue(text.endswith(head))
+                    self.assertNotIn('<tool_result>{"name"', text)
+                    self.assertEqual(text.count(self.SCHEMAS), 1 if names else 0)
+                    for name in ("search", "end", "fetch", "act"):
+                        self.assertEqual(text.count(f'{{"name": "{bb}{name}"'), 1 if name in names else 0)
+                self.assertIn(f"<tool_result>Loaded, callable now by these exact names: {bb}search, {bb}end</tool_result>"
+                              "<｜System｜>\n\n## Tools", added[0])
+                self.assertIn(f"<tool_result>Loaded, callable now by these exact names: {bb}search</tool_result>" + head,
+                              added[2])
+                self.assertIn('"required": ["query"]', added[0])
+                # control tokens: exactly the template's own, none from the tool descriptions
+                (p, a), (_, b) = turns[:2]
+                tail = b[len(a):]
+                self.assertEqual([t for t in tail if t in (system, user, assistant)], [user, system, assistant])
+                self.assertEqual(tail.count(special["</think>"]),       # the answered turn's and the instructions' own
+                                 1 + reference.TOOLS_TEMPLATE.count("{thinking_end_token}"))
+                self.assertIn("<｜DSML｜>, </think>, <｜User｜> or <｜System｜> as control", added[0])
+                q = turns[1][0]
+                at = str(q).index("never inject")
+                end = str(q).index("as control tokens", at)
+                self.assertFalse([s for s in q.special_spans if s[0] < end and s[1] > at])
+
+    def test_1214_reference_text_images_and_unknown_tools(self):
+        bb = self.BB
+        picture = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+        req = {"tools": self.CORE + self.DEFERRED, "messages": [{"role": "user", "content": "Go"}] + self._load(
+            1, [bb + "end", bb + "missing", "Bash", bb + "end"], [{"type": "text", "text": "Done loading."}, picture])}
+        req["messages"][-1]["content"].append({"type": "text", "text": "And hurry."})
+        m, t, kw = anthropic_to_messages(copy.deepcopy(req), deepseek=True)
+        inputs = ChatTemplate.deepseek_inputs(m, t, kw)
+        before = copy.deepcopy(inputs)
+        prompt, media = reference.encode_messages(**inputs, return_multi_modal_data=True)
+        self.assertEqual(inputs, before)                    # (PreflightIds hashes them; they stay as they were)
+        self.assertEqual(len(media["images"]), 1)
+        self.assertEqual(deepseek_images(m), deepseek_images(inputs["messages"]))
+        self.assertIn(f"<tool_result>Loaded, callable now by these exact names: {bb}end, Bash\n"
+                      f"Not available: {bb}missing\n\nDone loading.\n\n{reference.IMAGE_PLACEHOLDER}</tool_result>\n\n"
+                      "And hurry.<｜System｜>\n\n## Tools", str(prompt))
+        block = str(prompt)[str(prompt).index("And hurry."):]
+        self.assertEqual(block.count(f'{{"name": "{bb}end"'), 1)
+        self.assertNotIn('{"name": "Bash"', block)          # (declared at the start already)
+        # tool_choice none: nothing is offered, so nothing is said to be callable
+        m, t, kw = anthropic_to_messages(dict(copy.deepcopy(req), tool_choice={"type": "none"}), deepseek=True)
+        none = str(reference.encode_messages(**ChatTemplate.deepseek_inputs(m, t, kw)))
+        self.assertNotIn(self.SCHEMAS, none)
+        self.assertNotIn("callable now", none)
+        # a reference without a name is what it was before
+        bad = [{"role": "user", "content_blocks": [{"type": "tool_reference"}]}]
+        self.assertIn("[Unsupported tool_reference]", str(reference.encode_messages(bad, "chat")))
+
+    def test_1214_parallel_loads_render_one_system_turn(self):
+        bb = self.BB
+        openai = [{"type": "function", "defer_loading": bool(t.get("defer_loading")), "function": {
+            "name": t["name"], "description": t["description"], "parameters": t["input_schema"]}}
+            for t in self.CORE + self.DEFERRED]
+        call = lambda i: {"id": i, "type": "function", "function": {"name": "ToolSearch", "arguments": "{}"}}  # noqa: E731
+        ref = lambda n: [{"type": "tool_reference", "tool_name": bb + n}]  # noqa: E731
+        req = {"tools": openai, "messages": [
+            {"role": "user", "content": "Go"},
+            {"role": "assistant", "content": "", "tool_calls": [call("a"), call("b")]},
+            {"role": "tool", "tool_call_id": "b", "content": ref("end")},
+            {"role": "tool", "tool_call_id": "a", "content": ref("search")}]}
+        m, t, kw = openai_to_messages(req, deepseek=True)
+        svc = self._service("DeepSeek-V4.1-Flash-1214")
+        whole = str(svc.template.render(m, tools=t, **kw))
+        text = whole[whole.index("<tool_result>"):]
+        self.assertLess(text.index(bb + "search</tool_result>"), text.index(bb + "end</tool_result>"))
+        self.assertEqual((text.count(self.SCHEMAS), text.count("<｜System｜>"), text.count("<｜User｜>")), (1, 2, 1))
+        self.assertNotIn("defer_loading", whole)
+        # as `context` (the reference encoder's split) the same conversation gives the same prompt
+        inputs = ChatTemplate.deepseek_inputs(m, t, kw)
+        msgs = inputs.pop("messages")
+        for cut in (1, 2, 3, 4):
+            if msgs[cut - 1]["role"] in ("user", "assistant", "system") and msgs[cut:cut + 1]:
+                self.assertTrue(whole.endswith(str(reference.encode_messages(msgs[cut:], context=msgs[:cut], **inputs))))
+
+    def test_1214_every_tool_deferred(self):
+        svc = self._service("DeepSeek-V4.1-Flash-1214")
+        bb = self.BB
+        for env in ({}, self.STATIC):
+            for system in ("Use tools.", None):
+                with self.subTest(env=env, system=system), patch.dict(os.environ, env, clear=False):
+                    req = {"tools": self.DEFERRED, "messages": [{"role": "user", "content": "Go"}]}
+                    if system:
+                        req["system"] = system
+                    first, a = self._render(svc, req)
+                    self.assertNotIn("## Tools", str(first))        # nothing is callable yet: no empty tool list
+                    req["messages"] += self._load(1, [bb + "end"])
+                    second, b = self._render(svc, req)
+                    self.assertEqual(b[:len(a)], a)
+                    self.assertEqual(str(second).count(self.SCHEMAS), 1)
+                    self.assertIn(f'{bb}end</tool_result><｜System｜>\n\n## Tools', str(second))
+                    self.assertTrue(str(second).endswith("<｜Assistant｜><think>"))
 
 
 if __name__ == "__main__":

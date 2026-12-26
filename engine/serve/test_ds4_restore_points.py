@@ -70,6 +70,35 @@ class RestorePoints(unittest.TestCase):
     def points(self, ids, tail=512):
         return deepseek_restore_points(ids, self.svc.ds_user_id, self.svc.ds_system_id, tail)
 
+    def test_tools_loaded_mid_conversation(self):
+        """A deferred tool's declaration is a system turn after the result that loaded it: the shared start stays where
+        it was before the load, and the last mark is the turn the declaration opens."""
+        from serve.frontend import anthropic_to_messages
+        from serve.server import deepseek_restore_points_fast
+        eager = {"name": "ToolSearch", "description": TOOL["function"]["description"], "input_schema": {"type": "object"}}
+        late = {"name": "lookup", "description": "Late.", "input_schema": {"type": "object"}, "defer_loading": True}
+        base = [{"role": "user", "content": "Go.\n" + DOC}]
+        load = [{"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "ToolSearch", "input": {"query": "l"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [
+                    {"type": "tool_reference", "tool_name": "lookup"}]}]}]
+        for env in ({}, {"MAYA_DS4_STATIC_FIRST": "1"}, {"MAYA_DS4_STATIC_FIRST": "1", "MAYA_DS4_PREFIX_TIERS": "1"}):
+            with self.subTest(env=env), unittest.mock.patch.dict(os.environ, env):
+                ids = [self.svc.prepare(*anthropic_to_messages({"system": SYSTEM, "messages": m, "tools": t}, deepseek=True), 100)[0]
+                       for m, t in ((base, [eager]), (base + load, [eager, late]))]
+                self.assertEqual(ids[1][:len(ids[0])], ids[0])
+                before, after = (self.points(i, 0) for i in ids)
+                self.assertGreater(before["shared"], 0)
+                self.assertEqual({k: v for k, v in after.items() if k != "marks"},
+                                 {k: v for k, v in before.items() if k != "marks"})
+                mark = after["marks"][-1]
+                self.assertEqual(ids[1][mark], self.svc.ds_system_id)
+                self.assertIn('"name": "lookup"', self.tok.decode(ids[1][mark:]))
+                self.assertGreater(mark, len(ids[0]))
+                for i in ids:
+                    for tail in (0, 512):
+                        self.assertEqual(deepseek_restore_points_fast(i, self.svc.ds_user_id, self.svc.ds_system_id, tail),
+                                         self.points(i, tail))
+
     def chat(self, last="And how did region 3 do in the last quarter?", system=SYSTEM):
         return [{"role": "system", "content": system},
                 {"role": "user", "content": "Here are the figures.\n" + DOC},
