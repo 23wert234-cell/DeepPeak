@@ -224,11 +224,30 @@ def to_json(value: Any) -> str:
         return json.dumps(value, ensure_ascii=True)
 
 
+def _is_deferred_tool(tool: Dict[str, Any]) -> bool:
+    """Return whether a tool declaration is marked for deferred loading."""
+    return bool(
+        tool.get("defer_loading")
+        or (isinstance(tool.get("function"), dict) and tool["function"].get("defer_loading"))
+    )
+
+
+def _strip_tool_meta(tool: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a tool schema without transport-only deferred-loading metadata."""
+    if "defer_loading" not in tool:
+        return tool
+    cleaned = dict(tool)
+    cleaned.pop("defer_loading", None)
+    return cleaned
+
+
 def tools_from_openai_format(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Extract function definitions with namespace-qualified names."""
     functions = []
     for tool in tools:
         function = dict(tool["function"])
+        if tool.get("defer_loading") and not function.get("defer_loading"):
+            function["defer_loading"] = True
         if tool.get("namespace") is not None:
             function["namespace"] = tool["namespace"]
         function["name"] = _tool_name_for_encoding(function)
@@ -651,7 +670,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 
 def render_tools(tools: List[Dict[str, Union[str, Dict[str, Any]]]]) -> str:
     """Render tool schemas into the V4.1 system prompt format."""
-    tools_json = [to_json(t) for t in tools]
+    tools_json = [to_json(_strip_tool_meta(t)) for t in tools]
 
     return _format_prompt(TOOLS_TEMPLATE,
         tool_schemas="\n".join(tools_json),
@@ -662,6 +681,45 @@ def render_tools(tools: List[Dict[str, Union[str, Dict[str, Any]]]]) -> str:
         thinking_start_token=_special(thinking_start_token),
         thinking_end_token=_special(thinking_end_token),
     )
+
+
+def _build_tool_catalog(
+    messages: List[Dict[str, Any]],
+    deferred_tools: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Build a name -> cleaned schema map across declared and deferred tools."""
+    catalog: Dict[str, Dict[str, Any]] = {}
+    sources: List[List[Dict[str, Any]]] = []
+    for msg in messages:
+        if msg.get("tools"):
+            sources.append(msg["tools"])
+    if deferred_tools:
+        sources.append(deferred_tools)
+    for raw_tools in sources:
+        wrapped = [
+            t if "function" in t else {"type": "function", "function": t}
+            for t in raw_tools
+            if isinstance(t, dict)
+        ]
+        for fn in tools_from_openai_format(wrapped):
+            name = fn.get("name")
+            if isinstance(name, str) and name:
+                catalog[name] = _strip_tool_meta(fn)
+    return catalog
+
+
+def _render_tool_reference(
+    block: Dict[str, Any],
+    tool_catalog: Optional[Dict[str, Dict[str, Any]]],
+) -> str:
+    """Resolve an Anthropic tool_reference block into its tool schema JSON."""
+    ref_name = block.get("tool_name") or block.get("name") or ""
+    if isinstance(ref_name, str) and ref_name:
+        schema = tool_catalog.get(ref_name) if tool_catalog else None
+        if schema is not None:
+            return to_json(schema)
+        return to_json({"tool_name": ref_name})
+    return f"[Unsupported {block.get('type')}]"
 
 
 def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
@@ -734,6 +792,8 @@ def render_message(
     effort_after_system: bool = False,
     effort_message: Optional[int] = None,
     last_user_idx: Optional[int] = None,
+    tool_catalog: Optional[Dict[str, Dict[str, Any]]] = None,
+    has_deferred_only: bool = False,
 ) -> str:
     """
     Render a single message at the given index into its V4.1 encoded string form.
@@ -758,7 +818,7 @@ def render_message(
     wo_eos = msg.get("wo_eos", False)
 
     if tools:
-        tools = tools_from_openai_format(tools)
+        tools = [t for t in tools_from_openai_format(tools) if not _is_deferred_tool(t)]
     if tool_calls:
         tool_calls = tool_calls_from_openai_format(tool_calls)
 
@@ -785,6 +845,8 @@ def render_message(
                 prompt += "\n\n" + line
         if tools:
             prompt += "\n\n" + render_tools(tools)
+        elif index == 0 and has_deferred_only:
+            prompt += "\n\n" + render_tools([])
         if response_format:
             prompt += "\n\n" + response_format_template.format(schema=to_json(response_format))
         if effort_late:
@@ -801,6 +863,8 @@ def render_message(
                 block_type = block.get("type")
                 if block_type == "text":
                     parts.append(block.get("text", ""))
+                elif block_type == "tool_reference":
+                    parts.append(_render_tool_reference(block, tool_catalog))
                 elif block_type == "tool_result":
                     tool_content = block.get("content", "")
                     if isinstance(tool_content, list):
@@ -808,6 +872,8 @@ def render_message(
                         for b in tool_content:
                             if b.get("type") == "text":
                                 text_parts.append(b.get("text", ""))
+                            elif b.get("type") == "tool_reference":
+                                text_parts.append(_render_tool_reference(b, tool_catalog))
                             else:
                                 text_parts.append(f"[Unsupported {b.get('type')}]")
                         tool_content = _join_prompts(text_parts, "\n\n")
@@ -942,6 +1008,7 @@ def _encode_messages_text(
     effort_after_system: bool = False,
     effort_message: Optional[int] = None,
     reuse_last_user: bool = False,
+    deferred_tools: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """Encode preprocessed (text-only) messages into the V4.1 prompt format."""
     context = context if context else []
@@ -952,7 +1019,8 @@ def _encode_messages_text(
 
     # Resolve drop_thinking: if any message has tools defined, don't drop thinking
     effective_drop_thinking = drop_thinking
-    if any(m.get("tools") for m in full_messages):
+    has_msg_tools = any(m.get("tools") for m in full_messages)
+    if has_msg_tools or deferred_tools:
         effective_drop_thinking = False
 
     if thinking_mode == "thinking" and effective_drop_thinking:
@@ -962,6 +1030,13 @@ def _encode_messages_text(
     else:
         num_to_render = len(messages)
         context_len = len(context)
+
+    tool_catalog = _build_tool_catalog(full_messages, deferred_tools) if (has_msg_tools or deferred_tools) else None
+    has_active_tools = any(
+        any(not _is_deferred_tool(t) for t in (m.get("tools") or []))
+        for m in full_messages
+    )
+    has_deferred_only = bool(tool_catalog) and not has_active_tools
 
     # (TLLX: the messages joined once - `prompt +=` joined the whole prompt again for every message, its text and
     #  its special spans, quadratic in a long conversation; _join_prompts over the parts gives the same text and spans)
@@ -979,6 +1054,8 @@ def _encode_messages_text(
             effort_after_system=effort_after_system,
             effort_message=effort_message,
             last_user_idx=last_user,
+            tool_catalog=tool_catalog,
+            has_deferred_only=has_deferred_only,
         ))
 
     return _join_prompts(parts)
@@ -995,6 +1072,7 @@ def encode_messages(
     return_multi_modal_data: bool = False,
     effort_message: Optional[int] = None,
     reuse_last_user: bool = False,
+    deferred_tools: Optional[List[Dict[str, Any]]] = None,
 ) -> Any:
     """Encode text or multimodal messages into the DeepSeek-V4.1 prompt format.
 
@@ -1021,6 +1099,7 @@ def encode_messages(
         effort_after_system=effort_after_system,
         effort_message=effort_message,
         reuse_last_user=reuse_last_user,
+        deferred_tools=deferred_tools,
     )
     if return_multi_modal_data:
         return prompt, {"images": images}

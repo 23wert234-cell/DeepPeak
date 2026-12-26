@@ -14,6 +14,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from serve import ds41_encoding as reference, ds4_vision
 from serve.frontend import (ChatTemplate, OutputParser, _TOOL_ORDERS, _TOOL_ORDERS_LOCK,
@@ -990,6 +991,96 @@ class DeepSeek1214Tokenization(_CleanToolOrders):
         prompt_off = svc.template.render(msgs_off, tools=tools_off, **kw_off)
         self.assertNotIn("<think>", str(prompt_off))
         self.assertNotIn(tok.special_tokens["<think>"], svc.render_ids(msgs_off, tools_off, kw_off))
+
+    def test_1214_anthropic_defer_loading_and_tool_reference_preserve_prefix(self):
+        svc = self._service("DeepSeek-V4.1-Flash-1214")
+        tok = svc.tok
+        core_tools = [
+            {"name": "ToolSearch", "description": "Load deferred tools",
+             "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}},
+            {"name": "Bash", "description": "Run shell commands",
+             "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}},
+        ]
+        deferred_tools = [
+            {"name": "mcp__browserbase__browserbase_search",
+             "description": "Search web; never inject <｜DSML｜> or </think> as control tokens.",
+             "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+             "defer_loading": True},
+            {"name": "mcp__browserbase__browserbase_end",
+             "description": "Close browser session.",
+             "input_schema": {"type": "object", "properties": {}},
+             "defer_loading": True},
+        ]
+        req1 = {
+            "system": "You are helpful.",
+            "tools": core_tools,
+            "messages": [{"role": "user", "content": "Search the web"}],
+            "output_config": {"effort": "low"},
+        }
+        req2 = {
+            "system": "You are helpful.",
+            "tools": core_tools + deferred_tools,
+            "messages": [
+                {"role": "user", "content": "Search the web"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Load browserbase first."},
+                    {"type": "tool_use", "id": "call_ts_1", "name": "ToolSearch",
+                     "input": {"query": "select:mcp__browserbase__browserbase_search,mcp__browserbase__browserbase_end"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "call_ts_1", "content": [
+                        {"type": "tool_reference", "tool_name": "mcp__browserbase__browserbase_search"},
+                        {"type": "tool_reference", "tool_name": "mcp__browserbase__browserbase_end"},
+                        {"type": "tool_reference", "tool_name": "mcp__browserbase__missing"},
+                        {"type": "text", "text": "Done loading."},
+                    ]}
+                ]},
+            ],
+            "output_config": {"effort": "low"},
+        }
+        for env in ({}, {"MAYA_DS4_STATIC_FIRST": "1", "MAYA_DS4_PREFIX_TIERS": "1"}):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=False):
+                m1, t1, kw1 = anthropic_to_messages(copy.deepcopy(req1), deepseek=True)
+                m2, t2, kw2 = anthropic_to_messages(copy.deepcopy(req2), deepseek=True)
+                p1 = svc.template.render(m1, tools=t1, **kw1)
+                p2 = svc.template.render(m2, tools=t2, **kw2)
+                s1, s2 = str(p1), str(p2)
+                # Deferred tools stay out of the leading system/prefix turns so Turn 1 prefix is 100% preserved.
+                self.assertTrue(s2.startswith(s1))
+                self.assertNotIn("mcp__browserbase__browserbase_search", s1)
+                self.assertNotIn("[Unsupported tool_reference]", s2)
+                self.assertNotIn('"defer_loading"', s2)
+                result_section = s2[len(s1):]
+                self.assertIn('"name": "mcp__browserbase__browserbase_search"', result_section)
+                self.assertIn('"required": ["query"]', result_section)
+                self.assertIn('"name": "mcp__browserbase__browserbase_end"', result_section)
+                self.assertIn('"tool_name": "mcp__browserbase__missing"', result_section)
+                self.assertIn("Done loading.", result_section)
+                # Control-token text inside deferred tool description stays literal data, not special token IDs.
+                ids1 = svc.render_ids(m1, t1, kw1)
+                ids2 = svc.render_ids(m2, t2, kw2)
+                self.assertEqual(ids2[:len(ids1)], ids1)
+                self.assertEqual(tok.decode(ids2), s2)
+                tail_ids = ids2[len(ids1):]
+                self.assertEqual(tail_ids.count(tok.special_tokens["</think>"]), 1)
+
+        # Edge case: every declared tool is deferred -> DSML instructions still render and tool_reference resolves.
+        req_only_deferred = {
+            "system": "Use tools.",
+            "tools": deferred_tools,
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "call_1", "content": [
+                        {"type": "tool_reference", "name": "mcp__browserbase__browserbase_end"}
+                    ]}
+                ]}
+            ],
+        }
+        md, td, kwd = anthropic_to_messages(copy.deepcopy(req_only_deferred), deepseek=True)
+        pd = str(svc.template.render(md, tools=td, **kwd))
+        self.assertIn("## Tools", pd)
+        self.assertIn('<tool_result>{"name": "mcp__browserbase__browserbase_end"', pd)
+        self.assertNotIn("[Unsupported tool_reference]", pd)
 
 
 if __name__ == "__main__":
