@@ -224,11 +224,33 @@ def to_json(value: Any) -> str:
         return json.dumps(value, ensure_ascii=True)
 
 
+def _is_deferred_tool(tool: Dict[str, Any]) -> bool:
+    """Return whether a tool declaration is marked for deferred loading."""
+    return bool(
+        tool.get("defer_loading")
+        or (isinstance(tool.get("function"), dict) and tool["function"].get("defer_loading"))
+    )
+
+
+def _strip_tool_meta(tool: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a tool schema without transport-only deferred-loading metadata."""
+    function = tool.get("function")
+    if isinstance(function, dict) and "defer_loading" in function:
+        tool = dict(tool, function=_strip_tool_meta(function))
+    if "defer_loading" not in tool:
+        return tool
+    cleaned = dict(tool)
+    cleaned.pop("defer_loading", None)
+    return cleaned
+
+
 def tools_from_openai_format(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Extract function definitions with namespace-qualified names."""
     functions = []
     for tool in tools:
         function = dict(tool["function"])
+        if tool.get("defer_loading") and not function.get("defer_loading"):
+            function["defer_loading"] = True
         if tool.get("namespace") is not None:
             function["namespace"] = tool["namespace"]
         function["name"] = _tool_name_for_encoding(function)
@@ -651,7 +673,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 
 def render_tools(tools: List[Dict[str, Union[str, Dict[str, Any]]]]) -> str:
     """Render tool schemas into the V4.1 system prompt format."""
-    tools_json = [to_json(t) for t in tools]
+    tools_json = [to_json(_strip_tool_meta(t)) for t in tools]
 
     return _format_prompt(TOOLS_TEMPLATE,
         tool_schemas="\n".join(tools_json),
@@ -662,6 +684,86 @@ def render_tools(tools: List[Dict[str, Union[str, Dict[str, Any]]]]) -> str:
         thinking_start_token=_special(thinking_start_token),
         thinking_end_token=_special(thinking_end_token),
     )
+
+
+def _reference_name(block: Any) -> Optional[str]:
+    """The tool an Anthropic tool_reference block names (None: any other block, or one without a name)."""
+    if not isinstance(block, dict) or block.get("type") != "tool_reference":
+        return None
+    name = block.get("tool_name") or block.get("name")
+    return name if isinstance(name, str) and name else None
+
+
+def _tools_by_name(tools: Optional[List[Dict[str, Any]]]) -> Dict[str, Dict[str, Any]]:
+    """Qualified name -> the declaration in OpenAI's form, without transport metadata."""
+    wrapped = [t if "function" in t else {"type": "function", "function": t}
+               for t in tools or [] if isinstance(t, dict)]
+    return {_tool_name_for_encoding(dict(t["function"], **({"namespace": t["namespace"]} if t.get("namespace") else {}))):
+            _strip_tool_meta(t) for t in wrapped}
+
+
+def declare_loaded_tools(
+    messages: List[Dict[str, Any]],
+    deferred_tools: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """(TLLX) Declare deferred tools where the conversation loaded them.
+
+    A tool result's tool_reference blocks become a line of text that names what was loaded, and the turn that holds
+    them is followed by V4.1's own mid-conversation system message with the schemas of the tools loaded there for the
+    first time.  Tools already declared (by a system message or an earlier load) are only named again.  Each message
+    depends on the ones before it alone, so a load never changes the prompt that leads up to it.  The input's messages
+    are not modified; messages without a reference are passed through as they are."""
+    return [m for _, m in _declare_loaded(messages, deferred_tools)]
+
+
+def _declare_loaded(messages, deferred_tools) -> List[Tuple[int, Dict[str, Any]]]:
+    """declare_loaded_tools, each message with the index of the input message it comes from."""
+    deferred = _tools_by_name(deferred_tools)
+    seen = set()                                # (declared so far: by a system message's tools or by a load)
+    out: List[Tuple[int, Dict[str, Any]]] = []
+    fresh: List[str] = []
+
+    def resolve(blocks: List[Any]) -> List[Any]:
+        names = list(dict.fromkeys(n for n in map(_reference_name, blocks) if n is not None))
+        if names:
+            known = [n for n in names if n in deferred or n in seen]
+            missing = [n for n in names if n not in deferred and n not in seen]
+            lines = []
+            if known:
+                lines.append("Loaded, callable now by these exact names: " + ", ".join(known))
+            if missing:
+                lines.append("Not available: " + ", ".join(missing))
+            for name in known:
+                if name not in seen:
+                    seen.add(name)
+                    fresh.append(name)
+        resolved, named = [], False
+        for block in blocks:
+            if _reference_name(block) is not None:
+                if not named:                   # one line, where the first reference stood
+                    resolved.append({"type": "text", "text": "\n".join(lines)})
+                    named = True
+            elif isinstance(block, dict) and block.get("type") == "tool_result" and isinstance(block.get("content"), list):
+                resolved.append(dict(block, content=resolve(block["content"])))
+            else:
+                resolved.append(block)
+        return resolved
+
+    for i, msg in enumerate(messages):
+        role = msg.get("role")
+        if msg.get("tools"):
+            seen.update(_tools_by_name([t for t in msg["tools"] if isinstance(t, dict) and not _is_deferred_tool(t)]))
+        if role in ("user", "tool"):
+            for key in ("content", "content_blocks"):
+                if isinstance(msg.get(key), list):
+                    msg = dict(msg, **{key: resolve(msg[key])})
+        out.append((i, msg))
+        # OpenAI's parallel results are one message each and render as one user turn: declare after the last of them.
+        more = role == "tool" and i + 1 < len(messages) and messages[i + 1].get("role") == "tool"
+        if fresh and not more:
+            out.append((i, {"role": "system", "content": "", "tools": [deferred[n] for n in fresh]}))
+            fresh.clear()
+    return out
 
 
 def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
@@ -758,7 +860,7 @@ def render_message(
     wo_eos = msg.get("wo_eos", False)
 
     if tools:
-        tools = tools_from_openai_format(tools)
+        tools = [t for t in tools_from_openai_format(tools) if not _is_deferred_tool(t)]
     if tool_calls:
         tool_calls = tool_calls_from_openai_format(tool_calls)
 
@@ -942,6 +1044,7 @@ def _encode_messages_text(
     effort_after_system: bool = False,
     effort_message: Optional[int] = None,
     reuse_last_user: bool = False,
+    deferred_tools: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """Encode preprocessed (text-only) messages into the V4.1 prompt format."""
     context = context if context else []
@@ -952,7 +1055,8 @@ def _encode_messages_text(
 
     # Resolve drop_thinking: if any message has tools defined, don't drop thinking
     effective_drop_thinking = drop_thinking
-    if any(m.get("tools") for m in full_messages):
+    # (TLLX: deferred ones too, so the first load does not change how earlier turns render)
+    if deferred_tools or any(m.get("tools") for m in full_messages):
         effective_drop_thinking = False
 
     if thinking_mode == "thinking" and effective_drop_thinking:
@@ -995,18 +1099,26 @@ def encode_messages(
     return_multi_modal_data: bool = False,
     effort_message: Optional[int] = None,
     reuse_last_user: bool = False,
+    deferred_tools: Optional[List[Dict[str, Any]]] = None,
 ) -> Any:
     """Encode text or multimodal messages into the DeepSeek-V4.1 prompt format.
+
+    deferred_tools (TLLX): declarations the leading turns leave out; declare_loaded_tools renders each where a
+    tool_reference loads it.
 
     Text-only calls return the prompt string. When return_multi_modal_data is
     true, the result is ``(prompt, media_data)``.
     """
+    n_context = len(context or [])
+    declared = _declare_loaded((context or []) + messages, deferred_tools)
+    context = [m for i, m in declared if i < n_context]
+    messages = [m for i, m in declared if i >= n_context]
     # Validate before merging can discard message-level textual fields.
-    for msg in (context or []) + messages:
+    for msg in context + messages:
         _validate_no_image_sp_tokens(msg)
 
     # Collect images only after tool results are in their final prompt order.
-    context = merge_tool_messages(context or [])
+    context = merge_tool_messages(context)
     messages = merge_tool_messages(messages)
     messages = sort_tool_results_by_call_order(context + messages)[len(context):]
     processed_context, _ = process_image_messages(context) if context else ([], [])
@@ -1021,6 +1133,7 @@ def encode_messages(
         effort_after_system=effort_after_system,
         effort_message=effort_message,
         reuse_last_user=reuse_last_user,
+        deferred_tools=deferred_tools,
     )
     if return_multi_modal_data:
         return prompt, {"images": images}

@@ -1,0 +1,17 @@
+{
+  "title": "Reading a new 13.3K prompt",
+  "subtitle": "Prompt tokens/s · separate test windows",
+  "decimals": 0,
+  "before": "Wave 8 (3a81da3, Dec 25)",
+  "after": "Production (d64bc02, Dec 26)",
+  "lower_is_better": false,
+  "kind": "2x V100",
+  "unit": " tok/s",
+  "rows": [
+    [
+      "Cold prefill",
+      1724.2,
+      2004.1
+    ]
+  ]
+}

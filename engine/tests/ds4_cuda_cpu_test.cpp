@@ -4,7 +4,8 @@
 //         against mv_kernel on the GGUF's own bytes; the FP16 rows
 //   iq1, iq2       MAYA_DS4_IQ_REPACK: IQ1_S and IQ2_XXS experts in planes (ds4_iq_repack.hpp, ds4_iq_planes.cuh) against
 //   set1, set2     the kernels on the GGUF's bytes - token and window experts; the light and the tile sets of a prompt
-//   check1, check2 the check the engine makes of all of them on its GPUs before it loads one
+//   dec1, dec2     TLLX_LIVE_pp_dec: the prompt experts' FP16 values from three products, against deq8's
+//   check1, check2, check2xs, check2s (and each with -1024, -1280: the experts' FFN) the check the engine makes of all of them on its GPUs before it loads one
 // Build: g++ -O2 -std=c++20 -ffp-contract=off -I tests/cuda_cpu -I src/ds4 -I include -I third_party/ggml
 #define DS4_CUDA_CPU 1
 #define DS4_PLUGIN_SDK 1
@@ -142,7 +143,10 @@ int q6_shape(const char* name, std::vector<Q6Job> jobs, int cols, std::mt19937& 
         const void* const ran = cuda_cpu::st().last;
         const bool pair = ran == (const void*) q6r_pair_kernel<2, true> || ran == (const void*) q6r_pair_kernel<2, false> ||
                           ran == (const void*) q6r_pair_kernel<3, true> || ran == (const void*) q6r_pair_kernel<4, true> ||
-                          ran == (const void*) q6r_pair_kernel<5, true> || ran == (const void*) q6r_pair_kernel<6, true>;
+                          ran == (const void*) q6r_pair_kernel<5, true> || ran == (const void*) q6r_pair_kernel<6, true> ||
+                          ran == (const void*) q6r_pair_kernel<2, true, 128> || ran == (const void*) q6r_pair_kernel<3, true, 128> ||
+                          ran == (const void*) q6r_pair_kernel<4, true, 128> || ran == (const void*) q6r_pair_kernel<5, true, 128> ||
+                          ran == (const void*) q6r_pair_kernel<6, true, 128>;
         const bool want_pair = s.v5 >= 2 ? pairs_wide : (s.v5 == 1 && pairs);
         expect(pair == want_pair,
                std::string(name) + " columns " + std::to_string(cols) + ": " + s.what + " ran another kernel");
@@ -344,21 +348,42 @@ int window_case(int E, int FF, int groups, int most, bool plan, std::mt19937& rn
     int runs = 0, real = 0;
     for (float v : h0) real += std::isfinite(v) && v != 7.0f && std::fabs(v) > 1e-6f;
     expect(real > (int) ent.size() * FF / 4, what + ": the reference is hardly a computation (" + std::to_string(real) + " values)");
-    for (int cap2 : {0, 1}) {
-        g_iq_ne2_cap.store(cap2, std::memory_order_relaxed);
-        for (int gp : {0, 1}) {
-            g_iq_gu_pass.store(gp, std::memory_order_relaxed);
-            for (int ne : {1, 2, 4, 10}) {
-                std::fill(h1.begin(), h1.end(), 7.0f), std::fill(y1.begin(), y1.end(), 7.0f);
-                expect(launch_planes<true>(b, groups, ne, nullptr) && launch_planes<false>(b, groups, ne, nullptr), what + ": refused");
-                expect(same(h0, h1), what + ": gate / up in planes (gp=" + std::to_string(gp) + ", cap2=" + std::to_string(cap2) + "), passes of " + std::to_string(std::min(ne, 4)));
-                expect(same(y0, y1), what + ": down in planes (cap2=" + std::to_string(cap2) + "), passes of " + std::to_string(std::min(ne, 4)));
-                runs += 2;
+    auto to_planar = [](const uint8_t* src, int rows, int k) {
+        Bytes out((size_t) rows * k);
+        for (int r = 0; r < rows; ++r)
+            for (int at = 0; at < k; ++at) {
+                const int sb = at >> 5, off = at & 31;
+                const int dst = off < 16 ? (sb * 16 + off) : ((k >> 1) + sb * 16 + (off - 16));
+                out.p()[(size_t) r * k + dst] = src[(size_t) r * k + at];
+            }
+        return out;
+    };
+    Bytes xq_p = to_planar(xq.p(), W, E), hq_p = to_planar(hq.p(), entries, FF);
+    for (int pl : {0}) {   // planar layout removed after Opus R7 revert (0 BW gain)
+        b.xq = (const int8_t*) (pl ? xq_p.p() : xq.p());
+        b.hq = (const int8_t*) (pl ? hq_p.p() : hq.p());
+        b.xq_planar = pl;
+        b.hq_planar = pl;
+        for (int cap2 : {0, 1, 2}) {   // (2: TLLX_LIVE_iq_lean's books, every group in passes of at most two)
+            g_iq_ne2_cap.store(cap2 != 0, std::memory_order_relaxed);
+            g_iq_lean.store(cap2 == 2, std::memory_order_relaxed);
+            for (int gp : {0, 1, 2}) {
+                g_iq_gu_pass.store(gp, std::memory_order_relaxed);
+                g_iq_dn_pass.store(gp & 1, std::memory_order_relaxed);
+                for (int ne : {1, 2, 4, 10}) {
+                    std::fill(h1.begin(), h1.end(), 7.0f), std::fill(y1.begin(), y1.end(), 7.0f);
+                    expect(launch_planes<true>(b, groups, ne, nullptr) && launch_planes<false>(b, groups, ne, nullptr), what + ": refused");
+                    expect(same(h0, h1), what + ": gate / up in planes (pl=" + std::to_string(pl) + ", gp=" + std::to_string(gp) + ", cap2=" + std::to_string(cap2) + "), passes of " + std::to_string(std::min(ne, 4)));
+                    expect(same(y0, y1), what + ": down in planes (pl=" + std::to_string(pl) + ", dn=" + std::to_string(gp & 1) + ", cap2=" + std::to_string(cap2) + "), passes of " + std::to_string(std::min(ne, 4)));
+                    runs += 2;
+                }
             }
         }
     }
     g_iq_ne2_cap.store(0, std::memory_order_relaxed);
+    g_iq_lean.store(0, std::memory_order_relaxed);
     g_iq_gu_pass.store(0, std::memory_order_relaxed);
+    g_iq_dn_pass.store(0, std::memory_order_relaxed);
     return runs;
 }
 // a prompt's sets: experts of 3, 9 and 70 rows through the light kernels, the FP32 and the tensor-core tiles
@@ -439,10 +464,21 @@ void test_sets(const char* name) {
     std::printf("%s: %d launches\n", name, set_case<T, R>(2048, 256, rng));
 }
 template <int T, int R>
-void test_check(const char* name) {   // (the engine's own before it loads an expert in planes)
-    const std::string err = planes_twins_t<T, R>(nullptr);
+void test_check(const std::string& only, const std::string& name) {   // (the engine's own before it loads an expert in planes)
+    for (int ff : {768, 1024, 1280}) {   // (each width a part of its own: check1, check1-1024, check1-1280)
+        const std::string part = name + (ff == 768 ? "" : "-" + std::to_string(ff));
+        if (!only.empty() && only != part) continue;
+        const std::string err = planes_twins_t<T, R>(nullptr, ff);
+        expect(err.empty(), part + ": " + err);
+        std::printf("%s: the engine's own check\n", part.c_str());
+    }
+}
+
+template <int T, int R>
+void test_pp_dec(const char* name) {   // (TLLX_LIVE_pp_dec's kernels: the engine's check before the switch goes on)
+    const std::string err = pp_dec_twins_t<T, R, 2048, 256>(nullptr);
     expect(err.empty(), std::string(name) + ": " + err);
-    std::printf("%s: the engine's own check\n", name);
+    std::printf("%s: the decoder of three products\n", name);
 }
 
 }  // namespace
@@ -462,10 +498,14 @@ int main(int argc, char** argv) {
         if (only.empty() || only == "set2") test_sets<kIQ2_XXS, kIQ2_XXSR>("set2");
         if (only.empty() || only == "set2xs") test_sets<kIQ2_XS, kIQ2_XSR>("set2xs");
         if (only.empty() || only == "set2s") test_sets<kIQ2_S, kIQ2_SR>("set2s");
-        if (seed == 1 && (only.empty() || only == "check1")) test_check<kIQ1_S, kIQ1_SR>("check1");
-        if (seed == 1 && (only.empty() || only == "check2")) test_check<kIQ2_XXS, kIQ2_XXSR>("check2");
-        if (seed == 1 && (only.empty() || only == "check2xs")) test_check<kIQ2_XS, kIQ2_XSR>("check2xs");
-        if (seed == 1 && (only.empty() || only == "check2s")) test_check<kIQ2_S, kIQ2_SR>("check2s");
+        if (seed == 1 && (only.empty() || only == "dec1")) test_pp_dec<kIQ1_S, kIQ1_SR>("dec1");
+        if (seed == 1 && (only.empty() || only == "dec2")) test_pp_dec<kIQ2_XXS, kIQ2_XXSR>("dec2");
+        if (seed == 1 && (only.empty() || only == "dec2xs")) test_pp_dec<kIQ2_XS, kIQ2_XSR>("dec2xs");
+        if (seed == 1 && (only.empty() || only == "dec2s")) test_pp_dec<kIQ2_S, kIQ2_SR>("dec2s");
+        if (seed == 1) test_check<kIQ1_S, kIQ1_SR>(only, "check1");
+        if (seed == 1) test_check<kIQ2_XXS, kIQ2_XXSR>(only, "check2");
+        if (seed == 1) test_check<kIQ2_XS, kIQ2_XSR>(only, "check2xs");
+        if (seed == 1) test_check<kIQ2_S, kIQ2_SR>(only, "check2s");
     }
     if (g_fail) return std::printf("%d failures\n", g_fail), 1;
     std::printf("bit for bit\n");

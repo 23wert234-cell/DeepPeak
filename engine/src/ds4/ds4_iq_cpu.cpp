@@ -12,6 +12,7 @@
 #include "maya/kernels/cpu/iq3v_rows.hpp"
 #include "maya/kernels/cpu/iq_few.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
+#include "maya/kernels/f16_bits.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -68,6 +69,179 @@
 
 namespace maya::ds4::gguf {
 
+// ---- lane_sum_rows (ds4_gguf_cpu.hpp).  Each product goes through an empty asm: with -march=broadwell gcc makes a
+// product and a sum one FMA, intrinsics too, and the lane's plain loop never did.  (A target without fma cannot take
+// the intrinsics then: they carry the command line's.)
+namespace {
+#if defined(IQ_X86) && (defined(__GNUC__) || defined(__clang__))
+#define DS4_LANE_SUM_AVX2 1
+#define DS4_LANE_SUM_TGT __attribute__((target("avx2")))
+DS4_LANE_SUM_TGT inline __m256 lane_mul(__m256 w, const float* y) {
+    __m256 p = _mm256_mul_ps(w, _mm256_loadu_ps(y));
+    __asm__("" : "+x"(p));
+    return p;
+}
+DS4_LANE_SUM_TGT void lane_sum_one(float* out, const float* const* y, const float* w, int n, int e0, int e1) {
+    for (int e = e0; e < e1; ++e) {
+        float a = 0.0f;
+        for (int q = 0; q < n; ++q) {
+            float p = w[q] * y[q][e];
+            __asm__("" : "+x"(p));
+            a += p;
+        }
+        out[e] = a;
+    }
+}
+DS4_LANE_SUM_TGT void lane_sum_avx2(float* out, const float* const* y, const float* w, int n, int e0, int e1, bool stream) {
+    int e = e0;
+    if (stream) {
+        const int head = (int) ((64u - ((uintptr_t) (out + e) & 63u)) & 63u) / 4;   // (`out` is a float's address)
+        const int to = head < e1 - e ? e + head : e1;
+        lane_sum_one(out, y, w, n, e, to);
+        e = to;
+    }
+    for (; e + 32 <= e1; e += 32) {
+        __m256 a = _mm256_setzero_ps(), b = a, c = a, d = a;
+        for (int q = 0; q < n; ++q) {
+            const float* p = y[q] + e;
+            const __m256 v = _mm256_set1_ps(w[q]);
+            a = _mm256_add_ps(a, lane_mul(v, p));
+            b = _mm256_add_ps(b, lane_mul(v, p + 8));
+            c = _mm256_add_ps(c, lane_mul(v, p + 16));
+            d = _mm256_add_ps(d, lane_mul(v, p + 24));
+        }
+        float* o = out + e;
+        if (stream) {
+            _mm256_stream_ps(o, a), _mm256_stream_ps(o + 8, b);
+            _mm256_stream_ps(o + 16, c), _mm256_stream_ps(o + 24, d);
+        } else {
+            _mm256_storeu_ps(o, a), _mm256_storeu_ps(o + 8, b);
+            _mm256_storeu_ps(o + 16, c), _mm256_storeu_ps(o + 24, d);
+        }
+    }
+    lane_sum_one(out, y, w, n, e, e1);
+    if (stream) _mm_sfence();
+}
+// (Wave 13) the same sums on top of what `out` holds: the prompt lane's further batches (lane_add_rows)
+DS4_LANE_SUM_TGT void lane_add_avx2(float* out, const float* const* y, const float* w, int n, int e0, int e1) {
+    int e = e0;
+    for (; e + 16 <= e1; e += 16) {
+        __m256 a = _mm256_loadu_ps(out + e), b = _mm256_loadu_ps(out + e + 8);
+        for (int q = 0; q < n; ++q) {
+            const __m256 v = _mm256_set1_ps(w[q]);
+            a = _mm256_add_ps(a, lane_mul(v, y[q] + e));
+            b = _mm256_add_ps(b, lane_mul(v, y[q] + e + 8));
+        }
+        _mm256_storeu_ps(out + e, a), _mm256_storeu_ps(out + e + 8, b);
+    }
+    for (; e < e1; ++e) {
+        float a = out[e];
+        for (int q = 0; q < n; ++q) {
+            float p = w[q] * y[q][e];
+            __asm__("" : "+x"(p));
+            a += p;
+        }
+        out[e] = a;
+    }
+}
+// (Wave 13) TLLX_LIVE_combine_fp16's and _pub_fp16's conversions on the F16C unit.  vcvtps2ph to nearest even gives
+// f16_from_f32's bits for every number once it lies in +-65504, vcvtph2ps is exact
+#define DS4_LANE_F16_TGT __attribute__((target("avx2,f16c")))
+DS4_LANE_F16_TGT inline __m128i lane_half(__m256 v) {   // (serve_lane's clamp, then the rounding)
+    v = _mm256_min_ps(_mm256_set1_ps(65504.0f), _mm256_max_ps(_mm256_set1_ps(-65504.0f), v));
+    return _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+}
+DS4_LANE_F16_TGT int lane_sum_f16_avx2(uint16_t* out, const float* const* y, const float* w, int n, int e0, int e1, bool stream) {
+    stream = stream && ((uintptr_t) (out + e0) & 15u) == 0;   // (whole 16-byte stores)
+    int e = e0;
+    for (; e + 16 <= e1; e += 16) {
+        __m256 a = _mm256_setzero_ps(), b = a;
+        for (int q = 0; q < n; ++q) {
+            const __m256 v = _mm256_set1_ps(w[q]);
+            __m256 p = _mm256_mul_ps(v, _mm256_loadu_ps(y[q] + e)), r = _mm256_mul_ps(v, _mm256_loadu_ps(y[q] + e + 8));
+            __asm__("" : "+x"(p), "+x"(r));
+            a = _mm256_add_ps(a, p), b = _mm256_add_ps(b, r);
+        }
+        __m128i* const o = reinterpret_cast<__m128i*>(out + e);
+        if (stream) _mm_stream_si128(o, lane_half(a)), _mm_stream_si128(o + 1, lane_half(b));
+        else _mm_storeu_si128(o, lane_half(a)), _mm_storeu_si128(o + 1, lane_half(b));
+    }
+    if (stream) _mm_sfence();
+    return e;
+}
+DS4_LANE_F16_TGT int lane_f32_avx2(const uint16_t* src, float* dst, int n) {
+    int j = 0;
+    for (; j + 8 <= n; j += 8)
+        _mm256_storeu_ps(dst + j, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + j))));
+    return j;
+}
+bool lane_f16c() {
+    static const bool on = __builtin_cpu_supports("avx2") != 0 && __builtin_cpu_supports("f16c") != 0;
+    return on;
+}
+#endif
+}  // namespace
+void lane_sum_rows_f16(uint16_t* out, const float* const* y, const float* w, int n, int e0, int e1, bool stream) {
+    int e = e0;
+#if defined(DS4_LANE_SUM_AVX2)
+    if (lane_f16c()) e = lane_sum_f16_avx2(out, y, w, n, e0, e1, stream);
+#endif
+    (void) stream;
+    for (; e < e1; ++e) {
+        float a = 0.0f;
+        for (int q = 0; q < n; ++q) {
+            const volatile float p = w[q] * y[q][e];
+            a += p;
+        }
+#if defined(MAYA_NATIVE_EXPERTS)
+        out[e] = maya::kernels::f16_from_f32(a > 65504.0f ? 65504.0f : (a < -65504.0f ? -65504.0f : a));
+#else
+        out[e] = 0;
+#endif
+    }
+}
+void lane_rows_f32(const uint16_t* src, float* dst, int n) {
+    int j = 0;
+#if defined(DS4_LANE_SUM_AVX2)
+    if (lane_f16c()) j = lane_f32_avx2(src, dst, n);
+#endif
+#if defined(MAYA_NATIVE_EXPERTS)
+    for (; j < n; ++j) dst[j] = maya::kernels::f32_from_f16(src[j]);
+#else
+    for (; j < n; ++j) dst[j] = 0.0f;
+#endif
+}
+void lane_add_rows(float* out, const float* const* y, const float* w, int n, int e0, int e1, bool first) {
+    if (first) return lane_sum_rows(out, y, w, n, e0, e1, false);
+#if defined(DS4_LANE_SUM_AVX2)
+    static const bool avx2 = __builtin_cpu_supports("avx2") != 0;
+    if (avx2) return lane_add_avx2(out, y, w, n, e0, e1);
+#endif
+    for (int e = e0; e < e1; ++e) {
+        float a = out[e];
+        for (int q = 0; q < n; ++q) {
+            const volatile float p = w[q] * y[q][e];
+            a += p;
+        }
+        out[e] = a;
+    }
+}
+void lane_sum_rows(float* out, const float* const* y, const float* w, int n, int e0, int e1, bool stream) {
+#if defined(DS4_LANE_SUM_AVX2)
+    static const bool avx2 = __builtin_cpu_supports("avx2") != 0;
+    if (avx2) return lane_sum_avx2(out, y, w, n, e0, e1, stream);
+#endif
+    (void) stream;
+    for (int e = e0; e < e1; ++e) {
+        float a = 0.0f;
+        for (int q = 0; q < n; ++q) {
+            const volatile float p = w[q] * y[q][e];   // (rounded on its own, never part of an FMA)
+            a += p;
+        }
+        out[e] = a;
+    }
+}
+
 namespace {
 std::atomic<int> live_iq1_lut{-1}, live_iq2_fast{-1}, live_iq2_fast2{-1};
 std::atomic<uint64_t> live_iq2_select{0};   // (0: the environment's; else iq2_select_pack)
@@ -89,7 +263,7 @@ void iq_cpu_switches(int lut, int fast) {
 //  DS4_IQ1S_ROWS=1; -1 = its default, on)
 namespace {
 std::atomic<int> live_iq1_fast{-1}, live_iq1_one{-1}, live_iq2_one{-1};
-std::atomic<int> live_iq1x_direct{-1}, live_iq1x_pair{-1}, live_q8k_fast{-1}, live_rows_few{-1};
+std::atomic<int> live_iq1x_direct{-1}, live_iq1x_pair{-1}, live_q8k_fast{-1}, live_rows_few{-1}, live_rows_wide{-1};
 struct LiveSwitch {
     const char* name;
     std::atomic<int>* live;
@@ -104,6 +278,7 @@ const LiveSwitch kLive[] = {{"iq1_lut", &live_iq1_lut, nullptr}, {"iq2_fast", &l
                             {"iq1x_pair", &live_iq1x_pair, nullptr},
                             {"iq1_fast8", &live_iq1_variant[kIq1Fast8], nullptr},
                             {"q8k_fast", &live_q8k_fast, nullptr}, {"rows_few", &live_rows_few, nullptr},
+                            {"rows_wide", &live_rows_wide, nullptr},
                             {"iq1s_rows", nullptr, [](int v) { iq_cpu_iq1s_rows(v != 0); }}};
 }  // namespace
 bool iq_cpu_live_set(const char* name, int value) {
@@ -126,7 +301,7 @@ std::atomic<long long> g_live_next_ns{0};
 std::atomic<bool> g_live_busy{false};
 std::atomic<unsigned> g_live_set_mask{0};
 constexpr const char* kTllxLive[] = {"iq1_fast", "iq1_pf", "iq1x_pf", "iq1_fast8", "iq2_fast2", "iq1_one", "iq2_one",
-                                     "iq1x_direct", "iq1x_pair", "q8k_fast", "rows_few"};
+                                     "iq1x_direct", "iq1x_pair", "q8k_fast", "rows_few", "rows_wide"};
 constexpr int kLiveCount = sizeof kTllxLive / sizeof kTllxLive[0];
 void tllx_live_poll() {
     const long long now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1333,13 +1508,23 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
     const __m128i k14 = _mm_set1_epi16(14), k1 = _mm_set1_epi16(1);
     constexpr int S = 20;   // blocks a segment (1 pass for DeepSeek nb=20)
     // the tokens' bsums pair sums (chunk c: bsums[2c] + bsums[2c + 1], as ggml adds them), 8 int16 a block, once a call
-    thread_local std::vector<int16_t> pbuf;
-    pbuf.resize((size_t) 8 * NT * nb);
-    int16_t* P = pbuf.data();
+    alignas(32) int16_t pstack[8 * NT * S];
+    int16_t* P = pstack;
+    if (nb > S) {
+        thread_local std::vector<int16_t> pbuf;
+        pbuf.resize((size_t) 8 * NT * nb);
+        P = pbuf.data();
+    }
+    // (Wave 10B + Wave 11B L1D cap) 64-byte-aligned L1 copy of Q8_K qs blocks only when <= 20 KB (fits Broadwell 32 KB L1D
+    // alongside P/ix without thrashing at NT=6..8) and enough rows amortize the copy (100% bit-exact).
+    alignas(64) int8_t q_al[NT][S][256];
+    const bool use_al = nb <= S && NT * nb <= 80 && (r1 - r0) >= 16;
     for (int t = 0; t < NT; ++t)
-        for (int i = 0; i < nb; ++i)
+        for (int i = 0; i < nb; ++i) {
             _mm_storeu_si128((__m128i*) (P + 8 * (t * nb + i)), _mm_hadd_epi16(_mm_loadu_si128((const __m128i*) y[t][i].bsums),
                                                                               _mm_loadu_si128((const __m128i*) (y[t][i].bsums + 8))));
+            if (use_al) std::memcpy(q_al[t][i], y[t][i].qs, 256);
+        }
     for (int r = r0; r < r1; ++r) {
         const block_iq1_s* x = (const block_iq1_s*) (w + (size_t) r * rb);
         __m256 accf[NT];
@@ -1390,7 +1575,7 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
                     const __m256i c1 = (ib & 2) ? _mm256_shuffle_epi32(Lh, 0xAA) : _mm256_shuffle_epi32(Lh, 0x00);
                     const __m256i c2 = (ib & 2) ? _mm256_shuffle_epi32(Lh, 0xFF) : _mm256_shuffle_epi32(Lh, 0x55);
                     for (int t = 0; t < NT; ++t) {
-                        const int8_t* q8 = y[t][i].qs + 32 * ib;
+                        const int8_t* q8 = use_al ? (q_al[t][i] + 32 * ib) : (y[t][i].qs + 32 * ib);
                         const __m256i d1 = _mm256_maddubs_epi16(c1, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) q8), g1));
                         const __m256i d2 = _mm256_maddubs_epi16(c2, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (q8 + 32)), g2));
                         sumi[t] = _mm256_add_epi16(sumi[t], _mm256_add_epi16(d1, d2));
@@ -3407,22 +3592,26 @@ static bool fast_iq2xxs_use(int nt) {
 #endif
 
 #if defined(IQ_X86)
+// whether iq_few's rows for nt0 .. nt1 tokens give ggml-cpu's bits here
+static bool iq_few_bits(int type, int nt0, int nt1) {
+    bool ok = true;
+    for (int k = nt0; k <= nt1; ++k)
+        ok = ok && iq1v_check_exact(type, [type](const uint8_t* w, size_t rb, int n, const void* const* ap, int nt, float* const* op, int r0, int r1) {
+            float* o[kc::iq_few::kMaxNt];
+            for (int t = 0; t < nt; ++t) o[t] = op[t] + r0;
+            kc::iq_few::rows(type, w, rb, n, ap, nt, o, r0, r1, g_iq1_fma);
+        }, k);
+    std::fprintf(stderr, "ds4: rows for %d to %d tokens (iq_few), type %d: %s\n", nt0, nt1, type,
+                 ok ? "ggml's bits" : "not ggml's bits here, left out");
+    return ok;
+}
 // MAYA_DS4_ROWS_FEW=1 (DS4_ROWS_FEW; live TLLX_LIVE_rows_few), off by default: kernels/cpu/iq_few.cpp's rows for a call
 // of a few tokens, once a type's have given ggml-cpu's bits here
+constexpr int kFewNt = 4;   // its most tokens; from there on rows_wide
 static bool rows_few_ok(int type) {
     if (!isa().avx2 || !isa().f16c || !kc::iq_few::has(type) || (type == GGML_TYPE_IQ1_S && !own(type)))
         return false;   // (own: only needed to initialize g_iq1_fma for IQ1_S; do not block IQ2_XXS on Broadwell!)
-    const auto check = [type] {
-        bool ok = true;
-        for (int k = 1; k <= kc::iq_few::kMaxNt; ++k)
-            ok = ok && iq1v_check_exact(type, [type](const uint8_t* w, size_t rb, int n, const void* const* ap, int nt, float* const* op, int r0, int r1) {
-                float* o[kc::iq_few::kMaxNt];
-                for (int t = 0; t < nt; ++t) o[t] = op[t] + r0;
-                kc::iq_few::rows(type, w, rb, n, ap, nt, o, r0, r1, g_iq1_fma);
-            }, k);
-        std::fprintf(stderr, "ds4: rows for a few tokens (iq_few), type %d: %s\n", type, ok ? "ggml's bits" : "not ggml's bits here, left out");
-        return ok;
-    };
+    const auto check = [type] { return iq_few_bits(type, 1, kFewNt); };
     if (type == GGML_TYPE_IQ1_S) { static const bool ok = check(); return ok; }
     if (type == GGML_TYPE_IQ2_XXS) { static const bool ok = check(); return ok; }
     if (type == GGML_TYPE_IQ2_XS) { static const bool ok = check(); return ok; }
@@ -3436,7 +3625,7 @@ static bool rows_few_use(int type, int n, int nt) {
     //  MAYA_DS4_ROWS_FEW_NT: another most for every type, to measure)
     static const int all = [] {
         const char* v = std::getenv("MAYA_DS4_ROWS_FEW_NT");
-        return v == nullptr ? 0 : std::max(1, std::min(kc::iq_few::kMaxNt, std::atoi(v)));
+        return v == nullptr ? 0 : std::max(1, std::min(kFewNt, std::atoi(v)));
     }();
     const int most = all > 0 ? all : type == GGML_TYPE_IQ1_S ? 0 : 4;
     if (nt < 1 || nt > most || n > kc::iq_few::kMaxN || n % QK_K != 0) return false;
@@ -3445,28 +3634,57 @@ static bool rows_few_use(int type, int n, int nt) {
     const int live = live_rows_few.load(std::memory_order_relaxed);
     return (live < 0 ? env : live != 0) && rows_few_ok(type);
 }
+// (Wave 14) MAYA_DS4_ROWS_WIDE=1 (DS4_ROWS_WIDE; live TLLX_LIVE_rows_wide), off by default: a call of five tokens or more
+// of an IQ2 type by the same rows, in the fewest passes of up to eight tokens (9 -> 5 + 4), once they gave ggml-cpu's
+// bits here (timings: iq_few.cpp; ds4_rows_few_test --wide).  IQ1_S has its own: MAYA_DS4_IQ1_FAST8 from five tokens on,
+// MAYA_DS4_IQ1_FAST for two to four
+static bool rows_wide_use(int type, int n, int nt) {
+    if (nt <= kFewNt || n > kc::iq_few::kMaxN || n % QK_K != 0) return false;
+    if (type != GGML_TYPE_IQ2_XXS && type != GGML_TYPE_IQ2_XS && type != GGML_TYPE_IQ2_S) return false;
+    tllx_live_poll();
+    static const bool env = iq_switch("MAYA_DS4_ROWS_WIDE", "DS4_ROWS_WIDE");
+    const int live = live_rows_wide.load(std::memory_order_relaxed);
+    if (!(live < 0 ? env : live != 0) || !isa().avx2 || !isa().f16c || !kc::iq_few::has(type)) return false;
+    const auto check = [](int t) { return iq_few_bits(t, kFewNt, kc::iq_few::kMaxNt); };
+    if (type == GGML_TYPE_IQ2_XXS) { static const bool ok = check(GGML_TYPE_IQ2_XXS); return ok; }
+    if (type == GGML_TYPE_IQ2_XS) { static const bool ok = check(GGML_TYPE_IQ2_XS); return ok; }
+    static const bool ok = check(GGML_TYPE_IQ2_S);
+    return ok;
+}
+// run(t0, c) for nt tokens in the fewest passes of up to iq_few's most, as even as they go
+template <class F>
+static void iq_few_passes(int nt, F run) {
+    const int passes = (nt + kc::iq_few::kMaxNt - 1) / kc::iq_few::kMaxNt;
+    for (int p = 0, t0 = 0; p < passes; ++p) {
+        const int c = nt / passes + (p < nt % passes ? 1 : 0);
+        run(t0, c);
+        t0 += c;
+    }
+}
 #endif
 
 void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                     float* const* ff, int r0, int r1, float limit) {
 #if defined(IQ_X86)
-    if (r1 > r0 && limit >= 0.0f && rows_few_use(f.tg, f.n_embd, nt)) {   // (the epilogue below, on the same values)
-        const int nr = r1 - r0;
+    if (r1 > r0 && limit >= 0.0f && (rows_few_use(f.tg, f.n_embd, nt) || rows_wide_use(f.tg, f.n_embd, nt))) {
+        const int nr = r1 - r0;   // (the epilogue below, on the same values)
         thread_local std::vector<float> buf;
-        buf.resize((size_t) 2 * nt * nr);
-        float *go[kc::iq_few::kMaxNt], *uo[kc::iq_few::kMaxNt];
-        for (int t = 0; t < nt; ++t) go[t] = buf.data() + (size_t) t * nr, uo[t] = buf.data() + (size_t) (nt + t) * nr;
-        kc::iq_few::rows(f.tg, gate, f.gu_row, f.n_embd, act, nt, go, r0, r1, g_iq1_fma);
-        kc::iq_few::rows(f.tg, up, f.gu_row, f.n_embd, act, nt, uo, r0, r1, g_iq1_fma);
-        for (int t = 0; t < nt; ++t)
-            for (int r = 0; r < nr; ++r) {
-                float g = go[t][r], u = uo[t][r];
-                if (limit > 0.0f) {
-                    g = std::fmin(g, limit);
-                    u = std::fmin(std::fmax(u, -limit), limit);
+        buf.resize((size_t) 2 * std::min(nt, kc::iq_few::kMaxNt) * nr);
+        iq_few_passes(nt, [&](int t0, int c) {
+            float *go[kc::iq_few::kMaxNt], *uo[kc::iq_few::kMaxNt];
+            for (int t = 0; t < c; ++t) go[t] = buf.data() + (size_t) t * nr, uo[t] = buf.data() + (size_t) (c + t) * nr;
+            kc::iq_few::rows(f.tg, gate, f.gu_row, f.n_embd, act + t0, c, go, r0, r1, g_iq1_fma);
+            kc::iq_few::rows(f.tg, up, f.gu_row, f.n_embd, act + t0, c, uo, r0, r1, g_iq1_fma);
+            for (int t = 0; t < c; ++t)
+                for (int r = 0; r < nr; ++r) {
+                    float g = go[t][r], u = uo[t][r];
+                    if (limit > 0.0f) {
+                        g = std::fmin(g, limit);
+                        u = std::fmin(std::fmax(u, -limit), limit);
+                    }
+                    ff[t0 + t][r0 + r] = (g / (1.f + std::exp(-g))) * u;
                 }
-                ff[t][r0 + r] = (g / (1.f + std::exp(-g))) * u;
-            }
+        });
         return;
     }
 #endif
@@ -3592,11 +3810,12 @@ bool iq_cpu_iq2_fast_use(int type, int nt) { return iq_cpu_iq2_down_kernel(type,
 
 void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
 #if defined(IQ_X86)
-    if (r1 > r0 && rows_few_use(f.td, f.n_ff, nt)) {
-        float* o[kc::iq_few::kMaxNt];
-        for (int t = 0; t < nt; ++t) o[t] = out[t] + r0;
-        return kc::iq_few::rows(f.td, down, f.d_row, f.n_ff, hq, nt, o, r0, r1, g_iq1_fma);
-    }
+    if (r1 > r0 && (rows_few_use(f.td, f.n_ff, nt) || rows_wide_use(f.td, f.n_ff, nt)))
+        return iq_few_passes(nt, [&](int t0, int c) {
+            float* o[kc::iq_few::kMaxNt];
+            for (int t = 0; t < c; ++t) o[t] = out[t0 + t] + r0;
+            kc::iq_few::rows(f.td, down, f.d_row, f.n_ff, hq + t0, c, o, r0, r1, g_iq1_fma);
+        });
     if (r1 > r0 && nt > 0) {
         if (const int k2 = iq_cpu_iq2_down_kernel(f.td, nt)) {
             if (k2 == 1 && nt == 1 && f.td == GGML_TYPE_IQ2_XXS) {

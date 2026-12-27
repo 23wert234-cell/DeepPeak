@@ -853,6 +853,112 @@ class ParallelHistory(unittest.TestCase):
         self.assertEqual(check(), ({}, None))
 
 
+class ToolSearchRepeats(unittest.TestCase):
+    """Claude Code's ToolSearch: one search however it is spelled, and tools that are loaded need no second one."""
+
+    @staticmethod
+    def chat(*rounds, tail=()):
+        """rounds: (input, the names its result references, or a text), or a list of those made side by side."""
+        from serve.frontend import anthropic_to_messages
+        history = [{"role": "user", "content": "Search the web"}]
+        for i, batch in enumerate(rounds):
+            batch = batch if isinstance(batch, list) else [batch]
+            history += [
+                {"role": "assistant", "content": [{"type": "tool_use", "name": "ToolSearch" if "query" in given else "Bash",
+                                                   "id": f"{i}-{j}", "input": given} for j, (given, _) in enumerate(batch)]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"{i}-{j}", "content": got if isinstance(
+                    got, str) else [{"type": "tool_reference", "tool_name": n} for n in got]} for j, (_, got) in enumerate(batch)]}]
+        return anthropic_to_messages({"messages": history + list(tail)}, deepseek=True)[0]
+
+    def states(self, *rounds, tail=()):
+        """(blocked, the note's repeat) in both modes; they agree on these."""
+        msgs = self.chat(*rounds, tail=tail)
+        got = LG.parallel_state(msgs)
+        self.assertEqual(got, (LG.tool_blocked(msgs), LG.tool_repeat(msgs)))
+        return got
+
+    def test_identity(self):
+        key = LG.tool_key("ToolSearch", {"query": "select:a", "max_results": 1})
+        for args in ({"query": "select:a", "noop": True}, '{"noop": 1, "query": "select: a"}', {"query": "SELECT:a,a,"}):
+            for parallel in (False, True):
+                self.assertEqual(LG.tool_key("ToolSearch", args, parallel), key)
+        self.assertEqual(LG.tool_key("ToolSearch", {"query": "select:b, a"}), LG.tool_key("ToolSearch", {"query": "select:a,select:b,a"}))
+        self.assertEqual(LG.tool_key("ToolSearch", {"query": " web  fetch", "max_results": 3}),
+                         LG.tool_key("ToolSearch", {"query": "web fetch"}))
+        for other in ({"query": "select:A"}, {"query": "select:a,b"}, {"query": "a"}, {"query": 3}, {}, "no json"):
+            self.assertNotEqual(LG.tool_key("ToolSearch", other), key)
+        self.assertEqual(json.loads(key[1]), {"query": "select:a"})           # (_block_suffixes renders it as a call)
+        self.assertNotEqual(LG.tool_key("Other", {"query": "a", "noop": 1}), LG.tool_key("Other", {"query": "a"}))
+
+    def test_a_loaded_tool_is_noted_at_once_and_then_blocked(self):
+        first = ({"query": "select:a,b", "max_results": 5}, ["a", "b"])
+        again = [({"query": "select:a", "noop": True}, ["a"]), ({"query": "select:b", "max_results": 1}, ["b"])]
+        self.assertEqual(self.states(first), ({}, None))
+        blocked, rep = self.states(first, again[0])
+        self.assertEqual((blocked, rep), ({}, LG.ToolRepeat("ToolSearch", 2, ("a",))))
+        self.assertIn("already loaded: `a`", LG.tool_note(rep))
+        self.assertIn("exact name", LG.tool_note(rep))
+        blocked, rep = self.states(first, *again)
+        self.assertEqual(rep, LG.ToolRepeat("ToolSearch", 3, ("b",)))
+        self.assertNotEqual(LG.tool_note(rep), LG.tool_note(rep._replace(times=2)))
+        self.assertEqual(set(blocked), {LG.tool_key("ToolSearch", {"query": q}) for q in ("select:b,a", "select:a", "select:b")})
+        for key, r in blocked.items():
+            self.assertIn("exact name", LG.block_result(r) + LG.block_steer(r, key[1], 3))
+            self.assertIn("exact name", LG.block_note(r))
+        self.assertIn("call directly: `a`", LG.blocked_note(blocked))
+        # it stays blocked after other work and "continue"; the user's next instruction starts over
+        work = ({"command": "ls"}, "x")
+        self.assertEqual(self.states(first, *again, work), (blocked, None))
+        self.assertEqual(self.states(first, *again, tail=[{"role": "user", "content": "continue"}])[0], blocked)
+        self.assertEqual(self.states(first, *again, tail=[{"role": "user", "content": "now the docs"}]), ({}, None))
+
+    def test_what_is_a_new_search(self):
+        first = ({"query": "select:a"}, ["a"])
+        for rounds in (
+            [first, ({"query": "select:a,b"}, ["a", "b"]), ({"query": "select:c"}, ["c"])],     # each adds a tool
+            [first, ({"query": "select:zz"}, "No matching deferred tools found")],
+            [[first, ({"query": "select:a", "max_results": 1}, ["a"])]],                        # side by side
+            [first, ({"query": "web"}, ["a", "b"])],
+        ):
+            self.assertEqual(self.states(*rounds), ({}, None))
+        # a keyword search that finds only loaded tools is a repeat too, and is itself blocked after the second
+        web = ({"query": "web"}, ["a"])
+        self.assertEqual(self.states(first, web)[1].loaded, ("a",))
+        self.assertIn(LG.tool_key("ToolSearch", web[0]), self.states(first, web, web)[0])
+        # searches that find nothing: the ordinary count, over the one spelling
+        none = [({"query": "select:zz", "max_results": k}, "No matching deferred tools found") for k in range(LG.TOOL_BLOCK)]
+        self.assertEqual(self.states(*none[:2]), ({}, None))
+        self.assertEqual(self.states(*none[:3]), ({}, LG.ToolRepeat("ToolSearch", 3)))
+        self.assertEqual(list(self.states(*none)[0]), [LG.tool_key("ToolSearch", {"query": "select:zz"})])
+
+    def test_the_server_answers_a_blocked_search_and_keeps_the_prefix(self):
+        from serve.frontend import ChatTemplate, anthropic_to_messages
+        from serve.server import Service
+        from serve.test_ds4_restore_points import ROOT, Recording, Tok as DsTok
+        tok = DsTok()
+        svc = Service(Recording(tok, "Fine.", max_context=1 << 20), tok, ChatTemplate(ROOT / "tools/ds4/chat_template.jinja"))
+        tools = [{"name": "ToolSearch", "input_schema": {"type": "object"}},
+                 {"name": "a", "input_schema": {"type": "object"}, "defer_loading": True}]
+        prompts = []
+        for n in range(1, 5):
+            msgs = self.chat(*[({"query": "select:a", "max_results": k}, ["a"]) for k in range(n)])
+            _, t, kw = anthropic_to_messages({"messages": [], "tools": tools}, deepseek=True)
+            ids = svc.prepare(msgs, t, kw, 100)[0]
+            prompts.append(tok.decode(ids))
+            self.assertEqual("already loaded: `a`" in prompts[-1], n == 2)
+            self.assertEqual(set(kw["_blocked"] or {}) - {"_keep"},
+                             {LG.tool_key("ToolSearch", {"query": "select:a"})} if n >= 3 else set())
+            if n >= 3:
+                rep, suffix, thinks = next(v for k, v in kw["_blocked"].items() if k != "_keep")
+                self.assertIn("Not run.", tok.decode(suffix))
+                self.assertTrue(thinks)
+        turn = "<｜Assistant｜><think>"
+        for p, q in zip(prompts, prompts[1:]):                  # the guard's note is the only text that is read again
+            cut = p.rindex("\n\n[") if "oop guard" in p else p.rindex(turn)
+            self.assertTrue(q.startswith(p[:cut]))
+            self.assertEqual(q.count("### Available Tool Schemas"), 2)
+
+
 class ToolBlock(unittest.TestCase):
     """After TOOL_NUDGES notes the model wrote the same call again (GLM-5.3: "the loop guard is right, act
     differently" - and the same grep, ten more times): that call is blocked - it never reaches the client, the server

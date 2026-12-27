@@ -1,6 +1,20 @@
 # Benchmarks
 
-**Dec 25, evening** · [Current production speed, Wave 8](data/2026-12-25-wave8/) · **Dec 23, evening** · [Wave 4 and 5](data/2026-12-23-wave5/) · **Dec 23** · [V100 TP2 decode & prefill switches (`w112`–`w115`)](data/2026-12-23-v100-decode-prefill/) · **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
+**Dec 26** · [Current production speed](data/2026-12-26-production/) · **Dec 25, evening** · [Wave 8](data/2026-12-25-wave8/) · **Dec 23, evening** · [Wave 4 and 5](data/2026-12-23-wave5/) · **Dec 23** · [V100 TP2 decode & prefill switches (`w112`–`w115`)](data/2026-12-23-v100-decode-prefill/) · **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
+
+## Production, Dec 26 (`w135`, `w137`)
+
+[Measurements, charts and raw counters](data/2026-12-26-production/) for `d64bc02`, live since Dec 26, 15:03 UTC.
+
+| Tokens/s per user | Wave 8, Dec 25 | Production, Dec 26 | Round time |
+|---|---:|---:|---:|
+| Solo code | 92.3 | **96.9** | 52.2 → 44.0 ms |
+| Solo reasoning | 61.8 | **69.4** | 55.6 → 48.4 ms |
+| Two users | 45.4 | **46.0** | 61.1 → 65.7 ms |
+| Three users | 37.2 | **36.6** (33.6 with a 12 s disk stall) | 79.0 → 82.1 ms |
+| Cold 13.3K prompt | 1,724 | **2,004** | |
+
+The windows used different answer lengths. KL against exact routing is 0.082 (0.092 on Dec 22), 24 of 24 tasks were right.
 
 ## Wave 8 production rollout, Dec 25 (`w123`, `w124c`)
 
@@ -52,10 +66,11 @@ the same 2,709 answer tokens, with expert exchange.
 | Setting | KL | Same top token | ms per window of six |
 |---|---:|---:|---:|
 | Exact routing | 0 | 100 % | 183 to 197 |
-| Today (`DS4_ROUTE_PRIOR=0.40`, `MAYA_DS4_RAM_SKIP_W=0.22`) | 0.111 | 89.9 % | 71.9 |
-| Today with `TLLX_LIVE_skip_auto=60`, `TLLX_LIVE_skip_join=1`, `TLLX_LIVE_skip_size=1` | 0.092 | 90.6 % | 71.2 |
+| Dec 22 (`DS4_ROUTE_PRIOR=0.40`, `MAYA_DS4_RAM_SKIP_W=0.22`) | 0.111 | 89.9 % | 71.9 |
+| The same with `TLLX_LIVE_skip_auto=60`, `TLLX_LIVE_skip_join=1`, `TLLX_LIVE_skip_size=1` | 0.092 | 90.6 % | 71.2 |
 
-In real requests the three switches make rounds 2 to 4 % longer.
+In real requests the three switches make rounds 2 to 4 % longer. They are on in production, where the KL
+was [0.082 on Dec 27](data/2026-12-26-production/#quality).
 
 `maya-ds4 --ppl FILE` with `DS4_PPL_ARMS` scores several live-tune files on
 the same text in one process and prints KL, top-token agreement and the time

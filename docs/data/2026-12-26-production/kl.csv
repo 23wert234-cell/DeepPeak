@@ -1,0 +1,12 @@
+order,setting,kl,kl_se,top1_percent,ms_per_window
+0,exact routing (reference),0.00000,0.00000,100.00,158.10
+1,exact routing again,0.00597,0.00119,97.67,154.50
+2,exact routing with FP32 attention,0.00784,0.00137,97.82,154.25
+3,production (settling in),0.08637,0.01373,91.73,69.09
+4,production,0.08339,0.01189,90.92,65.41
+5,production without skip_auto skip_join skip_size,0.09154,0.01343,90.70,64.58
+6,production,0.08020,0.01135,91.03,66.14
+7,RAM_SKIP_W=0.18 and ROUTE_PRIOR=0.30,0.06373,0.00949,92.21,71.28
+8,RAM_SKIP_W=0.18,0.07186,0.01072,91.88,68.82
+9,ROUTE_PRIOR=0.30,0.07303,0.01099,91.36,68.13
+10,production,0.08267,0.01284,91.25,66.18

@@ -1,0 +1,32 @@
+{
+  "title": "Decode speed, Dec 25 to Dec 26",
+  "subtitle": "Tokens/s per user · separate test windows",
+  "decimals": 1,
+  "before": "Wave 8 (3a81da3, Dec 25)",
+  "after": "Production (d64bc02, Dec 26)",
+  "lower_is_better": false,
+  "kind": "2x V100",
+  "unit": " tok/s",
+  "rows": [
+    [
+      "Solo code",
+      92.32,
+      96.89
+    ],
+    [
+      "Solo reasoning",
+      61.78,
+      69.41
+    ],
+    [
+      "Two users, each",
+      45.44,
+      45.99
+    ],
+    [
+      "Three users, each",
+      37.21,
+      36.58
+    ]
+  ]
+}

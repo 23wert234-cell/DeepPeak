@@ -416,14 +416,17 @@ TOOL_REPS = 3           # ... hold the last one (name, arguments and result the 
 TOOL_NUDGES = 3         # notes (tool_note) before the server stops running it: then the call itself is blocked
 TOOL_BLOCK = TOOL_REPS + TOOL_NUDGES - 1   # (made this many times: TOOL_NUDGES notes went by, unheeded)
 CYCLE_MAX = 100         # a loop of more than TOOL_WINDOW calls: whole rounds of up to this many calls, TOOL_REPS times over
+LOADED_BLOCK = 2        # ToolSearch asked this often for tools it had already returned: such calls are blocked
 BLOCK_HEAT = 0.15       # each blocked attempt in one answer after the first: the temperature this much higher ...
 BLOCK_HEAT_MAX = 1.5    # ... up to this (off its track: the same call again and again is the model's surest path)
 
 
 class ToolRepeat(NamedTuple):
-    """The last tool call of a conversation that keeps coming back: `name`, `times` among the last TOOL_WINDOW."""
+    """The last tool call of a conversation that keeps coming back: `name`, `times` among the last TOOL_WINDOW.
+    loaded: a ToolSearch for tools an earlier one already returned - their names (loaded_again)."""
     name: str
     times: int
+    loaded: tuple = ()
 
 
 def _same(v) -> str:
@@ -576,11 +579,41 @@ def ends_with_results(messages: list[dict]) -> bool:
     return last.get("role") == "user" and len(messages) > 1 and messages[-2].get("role") == "tool" and _side_text(last)
 
 
+TOOL_SEARCH = "ToolSearch"      # Claude Code's loader of deferred tools; its results are tool_reference blocks
+_SELECT = re.compile(r"\s*select\s*:", re.I)
+
+
+def _select_names(query) -> tuple:
+    """The tools a ToolSearch query "select:a,b" names, sorted, each once (() for a keyword search)."""
+    if not isinstance(query, str) or not _SELECT.match(query):
+        return ()
+    return tuple(sorted({_SELECT.sub("", n, count=1).strip() for n in query.split(",")} - {""}))
+
+
+def _search_arguments(arguments):
+    """A ToolSearch call's arguments as the search they are: what it asks for, in one spelling.  How many results it
+    wants, notes and parameters the tool does not have ("noop") do not make it another search; where they do change
+    what comes back, the results differ and the calls do not count as repeats."""
+    given = arguments
+    if isinstance(given, str):
+        try:
+            given = json.loads(given)
+        except ValueError:
+            return arguments
+    if not isinstance(given, dict) or not isinstance(given.get("query"), str):
+        return arguments
+    names = _select_names(given["query"])
+    return {"query": "select:" + ",".join(names) if names else " ".join(given["query"].split())}
+
+
 def tool_key(name, arguments, parallel=False):
     """Match the actual Bash invocation even if the UI description changes.
     Only trim trailing blanks on simple commands. Quoted and escaped text,
     here-docs, execution flags and other tools keep their original semantics.
+    ToolSearch: the search alone (_search_arguments), with or without `parallel`.
     """
+    if name == TOOL_SEARCH:
+        arguments = _search_arguments(arguments)
     if parallel and name in ("Bash", "bash"):
         if isinstance(arguments, str):
             try:
@@ -610,13 +643,27 @@ def _ordered_results(m, ids, results):
     return [by_id[k] for k in ids]
 
 
-def _tool_calls(messages: list[dict], parallel=False) -> list[tuple]:
+def _references(content) -> tuple:
+    """The tools a result's tool_reference blocks name (Anthropic's deferred tools), in order."""
+    if not isinstance(content, list):
+        return ()
+    names = (p.get("tool_name") or p.get("name") for p in content
+             if isinstance(p, dict) and p.get("type") == "tool_reference")
+    return tuple(n for n in names if isinstance(n, str) and n)
+
+
+def _tool_calls(messages: list[dict], parallel=False, loads: list | None = None) -> list[tuple]:
     """(name, arguments, result, gist) of each tool call since the user's last message (one that says more than
     "continue"), in order.  Tool results come as tool messages or - DeepSeek over the Anthropic API - as a user
-    message's tool_result content_blocks; a client's side text beside them is not the user speaking."""
+    message's tool_result content_blocks; a client's side text beside them is not the user speaking.
+    loads (a list): gets, for each call returned, (the index of the message that made it, _references of its result)."""
     calls, pending, after = [], [], False
+    loads = [] if loads is None else loads
+    made = -1
     ids = []
-    for m in messages:
+    for at, m in enumerate(messages):
+        if not calls:                           # (the count started over)
+            loads.clear()
         role = m.get("role")
         results = _blocks_results(m) if role == "user" else []
         if results:                             # DeepSeek: the results in one user turn, in the calls' order
@@ -628,8 +675,11 @@ def _tool_calls(messages: list[dict], parallel=False) -> list[tuple]:
                 if not pending:
                     break
                 name, args = pending.pop(0)
-                result = _res(content if isinstance(content, str) else _text(content))
+                refs = _references(content)
+                text = content if isinstance(content, str) else _text(content)
+                result = _res(" ".join((text,) + refs) if refs else text)
                 calls.append((name, args, result, _gist(result)))
+                loads.append((made, refs))
             after = True
             if not (go_on(m) or _side_text(m)):  # the user's own words beside the results: the count starts over
                 calls, pending = [], []
@@ -638,7 +688,7 @@ def _tool_calls(messages: list[dict], parallel=False) -> list[tuple]:
                 calls, pending = [], []
             after = False
         elif role == "assistant":
-            batch = m.get("tool_calls") or []
+            batch, made = m.get("tool_calls") or [], at
             if parallel:
                 ids = [c.get("id") for c in batch]
             pending = [tool_key(f.get("name"), f.get("arguments"), parallel)
@@ -648,8 +698,47 @@ def _tool_calls(messages: list[dict], parallel=False) -> list[tuple]:
             name, args = pending.pop(0)
             result = _res(m.get("content"))
             calls.append((name, args, result, _gist(result)))
+            loads.append((made, _references(m.get("content"))))
             after = True
+    if not calls:
+        loads.clear()
     return calls
+
+
+def loaded_again(calls: list[tuple], loads: list[tuple]) -> tuple[dict, dict]:
+    """ToolSearch calls (_tool_calls with its `loads`) that ask for nothing but tools an earlier answer's search already
+    returned -> ({index in calls: ToolRepeat}, {(name, args): ToolRepeat} to block).  A schema that was returned stays
+    in the conversation, so already the first such call is worth a note; after LOADED_BLOCK of them every search of
+    this run for tools that are all loaded is blocked, whichever way it groups them.  A search that also names a tool
+    not returned yet, or finds one, is an ordinary call; so are calls made side by side in one answer."""
+    known, batch, now, again = set(), set(), None, {}
+    for i, ((name, args, _, _), (made, refs)) in enumerate(zip(calls, loads)):
+        if made != now:                         # (the next answer: it saw the results of the ones before it)
+            known |= batch
+            batch, now = set(), made
+        if name != TOOL_SEARCH:
+            continue
+        batch.update(refs)
+        want = _wanted(args) or tuple(sorted(set(refs)))
+        if want and known.issuperset(want):
+            again[i] = ToolRepeat(name, len(again) + 2, want)
+    blocked = {}
+    if len(again) >= LOADED_BLOCK:
+        known |= batch
+        for i, (name, args, _, _) in enumerate(calls):
+            want = _wanted(args) if name == TOOL_SEARCH else ()
+            if i in again or (want and known.issuperset(want)):
+                blocked[name, args] = ToolRepeat(name, len(again) + 1, want or again[i].loaded)
+    return again, blocked
+
+
+def _wanted(args: str) -> tuple:
+    """The tools a ToolSearch call names, from its key's arguments."""
+    try:
+        given = json.loads(args)
+    except ValueError:
+        return ()
+    return _select_names(given.get("query")) if isinstance(given, dict) else ()
 
 
 def parallel_state(messages):
@@ -658,16 +747,22 @@ def parallel_state(messages):
     Only newly returned calls earn notes. Suppressed calls stay blocked as
     unrelated results arrive. No state persists across requests or sessions.
     """
-    calls = _tool_calls(messages, parallel=True)
+    loads = []
+    calls = _tool_calls(messages, parallel=True, loads=loads)
     streaks = {}
     for name, args, result, _ in calls:
         key = (name, args)
         old, count = streaks.get(key, (None, 0))
         streaks[key] = (result, count + 1 if old == result else 1)
     blocked = {k: ToolRepeat(k[0], n) for k, (_, n) in streaks.items() if n >= TOOL_BLOCK}
+    again, loaded = loaded_again(calls, loads)
+    blocked.update(loaded)
     rep = None
     if calls and ends_with_results(messages):
         size = len(_blocks_results(messages[-1])) or 1
+        fresh = [again[i] for i in range(max(0, len(calls) - size), len(calls)) if i in again]
+        if fresh:
+            return blocked, fresh[-1]
         for name, args, _, _ in calls[-size:]:
             n = streaks[name, args][1]
             if n >= TOOL_REPS and (not rep or n > rep.times):
@@ -713,9 +808,13 @@ def tool_repeat(messages: list[dict]) -> ToolRepeat | None:
     gives another result, a poll that finally changes another one too: neither counts."""
     if not ends_with_results(messages):
         return None
-    calls = _tool_calls(messages)
+    loads = []
+    calls = _tool_calls(messages, loads=loads)
     if not calls:
         return None
+    again = loaded_again(calls, loads)[0].get(len(calls) - 1)
+    if again is not None:
+        return again
     times = _times(calls[-TOOL_WINDOW:], calls[-1])
     if times < TOOL_REPS:
         times = _cycle(calls)[0]                # (a round of more than TOOL_WINDOW calls, repeated whole)
@@ -726,7 +825,8 @@ def tool_blocked(messages: list[dict]) -> dict[tuple[str, str], ToolRepeat]:
     """The calls this request's answer may not make again, by (name, args_key(arguments)): each made TOOL_BLOCK times
     among the last TOOL_WINDOW since the user's last message with the same arguments and result (_times) - the notes
     after TOOL_REPS of them did not stop it.  The model may still run anything else, these too with other arguments."""
-    calls = _tool_calls(messages)
+    loads = []
+    calls = _tool_calls(messages, loads=loads)
     window = calls[-TOOL_WINDOW:]
     out = {}
     for c in window:
@@ -738,12 +838,15 @@ def tool_blocked(messages: list[dict]) -> dict[tuple[str, str], ToolRepeat]:
         for c in calls[-p:]:
             if reps > out.get(c[:2], ToolRepeat("", 0)).times:
                 out[c[:2]] = ToolRepeat(str(c[0]), reps)
+    out.update(loaded_again(calls, loads)[1])
     return {(str(k[0]), k[1]): v for k, v in out.items()}
 
 
 def blocked_note(blocked: dict) -> str:
     """The message after a user's "continue" when calls are blocked: which ones, before the model writes them."""
-    names = "; ".join(f"`{k[0]}` {_short(k[1])} ({v.times} runs, the same result)" for k, v in blocked.items())
+    names = "; ".join(f"`{k[0]}` {_short(k[1])} (" + (
+        f"already loaded, call directly: {_tools(v)}" if v.loaded else f"{v.times} runs, the same result") + ")"
+        for k, v in blocked.items())
     return (f"[The server's loop guard, not the user: these calls are blocked and will not run, they keep giving the "
             f"same result: {names}. Keep working on the task with something else - another command, another file, "
             "another part of the problem.]")
@@ -753,14 +856,27 @@ def _short(args: str, n: int = 120) -> str:
     return args if len(args) <= n else args[:n] + "...}"
 
 
+def _tools(rep: ToolRepeat, most: int = 8) -> str:
+    """The loaded tools' exact names, for a note."""
+    more = len(rep.loaded) - most
+    return ", ".join(f"`{n}`" for n in rep.loaded[:most]) + (f" and {more} more" if more > 0 else "")
+
+
 def block_result(rep: ToolRepeat) -> str:
     """The tool result the server writes for a blocked call (the client never sees the call)."""
+    if rep.loaded:
+        return (f"[Not run. The server's loop guard blocked this call: `{rep.name}` already loaded {_tools(rep)}. "
+                "Call the tool you need directly by that exact name.]")
     return (f"[Not run. The server's loop guard blocked this call: `{rep.name}` already ran {rep.times} times since "
             "the user's last message with these same arguments, and gave the same result every time.]")
 
 
 def block_note(rep: ToolRepeat) -> str:
     """The message after a blocked call's result: firmer than tool_note, since that one went unheeded."""
+    if rep.loaded:
+        return (f"[The server's loop guard, not the user: `{rep.name}` for tools that are already loaded is blocked and "
+                f"will not run again in this answer. {_tools(rep)}: schema loaded, ready to use. Your next tool call is "
+                "one of these by its exact name, or another step of the task.]")
     return (f"[The server's loop guard, not the user: you have been told {TOOL_NUDGES} times that `{rep.name}` with "
             "these arguments gives nothing new, and it is now blocked: it will not run again in this answer. Do not "
             "write it again. Keep working on the task, but change something real - other arguments, another command or "
@@ -777,10 +893,18 @@ STEERS = (   # the start of the model's own thinking after a blocked call (block
 )
 
 
+LOADED_STEERS = (
+    "{tools}: already loaded, `{name}` has nothing to add. I call the tool I need directly by its exact name:",
+    "No more `{name}` for these. The schema is in the conversation above, so I write the call to the tool itself:",
+)
+
+
 def block_steer(rep: ToolRepeat, args: str, tries: int) -> str:
     """The first words of the model's thinking after its `tries`-th blocked attempt in this answer: written for it in
     the prompt (the client never sees them), so it goes on from a step away from the call, not back to it - worded
     differently each time.  The model is never stopped: it goes on until it does something else."""
+    if rep.loaded:
+        return LOADED_STEERS[min(tries, len(LOADED_STEERS)) - 1].format(name=rep.name, tools=_tools(rep)) + " "
     return STEERS[min(tries, len(STEERS)) - 1].format(name=rep.name, times=rep.times, args=_short(args, 160)) + " "
 
 
@@ -808,9 +932,19 @@ NOTES = (    # tool_note's wording, one after another: the same words each time 
 )
 
 
+LOADED_NOTES = (    # (ToolSearch for tools an earlier one returned: loaded_again, from the first one on)
+    "[The server's loop guard, not the user: already loaded: {tools}. Their schemas are in the conversation above and "
+    "stay there; `{name}` does not need to run for them again. Call the tool you need directly by its exact name.]",
+    "[Loop guard (the server, not the user): {tools} were loaded before this `{name}` too. Further searches for loaded "
+    "tools are blocked and will not run. Make the call to the tool itself now, by its exact name.]",
+)
+
+
 def tool_note(rep: ToolRepeat) -> str:
     """The message after the repeated call's result: plain words, as a user would write them, said to be the
     server's - worded differently each time (NOTES, by how many runs; the last says a block comes next)."""
+    if rep.loaded:
+        return LOADED_NOTES[min(max(rep.times - 2, 0), len(LOADED_NOTES) - 1)].format(name=rep.name, tools=_tools(rep))
     k = min(max(rep.times - TOOL_REPS, 0), len(NOTES) - 1)
     return NOTES[k].format(name=rep.name, times=rep.times)
 

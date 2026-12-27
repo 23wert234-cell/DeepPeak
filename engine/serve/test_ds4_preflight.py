@@ -195,3 +195,35 @@ class Preflight(unittest.TestCase):
                 old = ds.encode_messages(messages, mode)
                 new = ds.encode_messages(messages, mode, reuse_last_user=True)
                 self.assertEqual((old, old.special_spans), (new, new.special_spans))
+
+    def test_tool_reference_uses_text_fast_path_and_hashes_deferred_tools(self):
+        req = {
+            "system": "Use the tools.",
+            "tools": [
+                {"name": "ToolSearch", "input_schema": {"type": "object"}},
+                {"name": "mcp__demo__ping", "description": "v1", "input_schema": {"type": "object"}, "defer_loading": True},
+            ],
+            "messages": [
+                {"role": "user", "content": "Ping"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "name": "ToolSearch", "id": "ts1", "input": {"query": "ping"}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "ts1", "content": [
+                        {"type": "tool_reference", "tool_name": "mcp__demo__ping"}]}]},
+            ],
+            "output_config": {"effort": "low"},
+        }
+        msgs, _, _ = anthropic_to_messages(copy.deepcopy(req), deepseek=True)
+        self.assertTrue(deepseek_only_text(msgs))
+        with patch.object(self.svc, "_encode_ds4", wraps=self.svc._encode_ds4) as enc:
+            first = prepare(self.svc, req, count=True)
+            second = prepare(self.svc, req)
+            self.assertEqual(first, second)
+            self.assertEqual(enc.call_count, 1)
+        changed = copy.deepcopy(req)
+        changed["tools"][1]["description"] = "v2"
+        prepare(self.svc, req, count=True)
+        with patch.object(self.svc, "_encode_ds4", wraps=self.svc._encode_ds4) as enc:
+            third = prepare(self.svc, changed)
+            self.assertEqual(enc.call_count, 1)
+            self.assertNotEqual(third[0][0], first[0][0])

@@ -21,6 +21,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace maya::ds4 {
@@ -49,6 +53,85 @@ inline bool fly_repeated(const std::vector<int32_t>& history, int64_t end) {
 inline bool fly_preserve_pick(bool protect, int pen_n, bool biased, const std::vector<int32_t>& history, int64_t end) {
     return protect && (pen_n > 0 || biased || fly_repeated(history, end));
 }
+
+// The tokens that hold an answer's structure, by the pack's vocabulary (tokenizer/vocab.json): FLy never trades one of
+// them, in either direction - the target's pick stands where the pick or the draft is a control token (<think>, </think>,
+// the end of the sentence, a role, the DSML marker) or may open a tag ("<", "</"), and everywhere inside a DSML tag, from
+// its marker to the ">" that closes it: a tool's name, a parameter's name and its string="..".  Host tables alone: asked
+// before either guard on the logits, so nothing is copied from the GPU for it.
+class FlyTokens {
+public:
+    // the vocabulary's {"token": id, ...}; V: the model's tokens, eos: its end token.  false (nothing known): not readable
+    bool load(const std::string& path, int V, int eos) {
+        std::ifstream f(path, std::ios::binary);
+        const std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        return parse(s, V, eos);
+    }
+    bool parse(std::string_view s, int V, int eos) {
+        cls_.clear();
+        dsml_ = -1;
+        std::vector<uint8_t> c((size_t) std::max(0, V), 0);
+        bool open = false, close = false;
+        size_t i = 0;
+        const auto skip = [&](const char* what) {
+            while (i < s.size() && std::string_view(what).find(s[i]) != std::string_view::npos) ++i;
+        };
+        for (skip(" \t\r\n{"); i < s.size() && s[i] == '"'; skip(" \t\r\n,")) {
+            std::string t;
+            for (++i; i < s.size() && s[i] != '"'; ++i) {
+                if (s[i] != '\\') { t += s[i]; continue; }
+                if (++i >= s.size()) return false;
+                if (s[i] == 'u') {   // (\uXXXX in UTF-8; half of a pair: a letter of no interest here)
+                    if (i + 4 >= s.size()) return false;
+                    const unsigned u = (unsigned) std::strtoul(std::string(s.substr(i + 1, 4)).c_str(), nullptr, 16);
+                    if (u < 0x80) t += (char) u;
+                    else if (u < 0x800) t += {(char) (0xc0 | u >> 6), (char) (0x80 | (u & 63))};
+                    else t += {(char) (0xe0 | u >> 12), (char) (0x80 | (u >> 6 & 63)), (char) (0x80 | (u & 63))};
+                    i += 4;
+                } else t += s[i] == 'n' ? '\n' : s[i] == 't' ? '\t' : s[i] == 'r' ? '\r' : s[i];
+            }
+            if (i >= s.size()) return false;
+            ++i;
+            skip(" \t\r\n:");
+            int id = 0;
+            const size_t digits = i;
+            for (; i < s.size() && s[i] >= '0' && s[i] <= '9' && i - digits < 9; ++i) id = id * 10 + (s[i] - '0');
+            if (i == digits) return false;
+            if (id >= V) continue;
+            uint8_t& k = c[(size_t) id];
+            const auto ends = [&](std::string_view e) { return t.size() >= e.size() && t.compare(t.size() - e.size(), e.size(), e) == 0; };
+            // (the full-width bar: only added tokens spell it, ordinary ones are written in the byte alphabet)
+            if (t.find("\xef\xbd\x9c") != std::string::npos || t == "<think>" || t == "</think>") k |= kControl;
+            if (t.find("DSML") != std::string::npos && (k & kControl)) dsml_ = id;
+            if (ends("<") || ends("</")) k |= kOpens, open = true;
+            if (t.find('>') != std::string::npos) k |= kCloses, close = true;
+        }
+        if (eos >= 0 && eos < V) c[(size_t) eos] |= kControl;
+        if (i >= s.size() || s[i] != '}' || !open || !close) return false;   // (cut short, or no vocabulary)
+        cls_ = std::move(c);
+        return true;
+    }
+    bool known() const { return !cls_.empty(); }
+    int dsml() const { return dsml_; }
+    // whether the target's pick must stand against draft at position `at`; history[0 .. at): the tokens before it (the
+    // window's own kept drafts among them).  Without a vocabulary, or the tokens before: yes
+    bool keep(int pick, int draft, const std::vector<int32_t>& history, int64_t at) const {
+        if (!known() || at < 0 || (uint64_t) at > history.size()) return true;
+        if ((of(pick) | of(draft)) & (kControl | kOpens)) return true;
+        for (int64_t i = at - 1; dsml_ >= 0 && i >= 0 && i >= at - kTag; --i) {
+            if (history[(size_t) i] == dsml_) return true;
+            if (of(history[(size_t) i]) & kCloses) return false;
+        }
+        return false;
+    }
+
+private:
+    static constexpr uint8_t kControl = 1, kOpens = 2, kCloses = 4;
+    static constexpr int64_t kTag = 256;   // (a tag's longest: a name of 64 characters is far shorter)
+    uint8_t of(int t) const { return t >= 0 && (size_t) t < cls_.size() ? cls_[(size_t) t] : kControl; }
+    std::vector<uint8_t> cls_;
+    int dsml_ = -1;
+};
 
 struct FlyStats {
     uint64_t windows = 0, drafts = 0, deferred = 0, rejected = 0;   // rejected: windows that still ended on a mismatch

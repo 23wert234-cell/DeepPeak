@@ -136,8 +136,15 @@ struct HcMsn {
     float mix_eps = 0.0f;
     unsigned* cnt = nullptr;
     HcFuse f;
+    // (Wave 13, TLLX_LIVE_hc_q8k) given: f.x's rows as ggml's Q8_K as well - q [T][dim], scales [T][dim / 32] and, where
+    // ks is, IQ1_S's sums [T][dim / 32]: what q8k_quant (ds4_gguf.cu) makes of them
+    int8_t* kq = nullptr;
+    float* kd = nullptr;
+    int2* ks = nullptr;
 };
-void hc_msn(const HcMsn& a, cudaStream_t s, int T);
+/// true: a.kq, a.kd (and a.ks) were given and are written - hc_msn_q8k_ok's shapes, TLLX_LIVE_hc_msn=2|3, f.q given
+bool hc_msn(const HcMsn& a, cudaStream_t s, int T);
+bool hc_msn_q8k_ok(int dim, int hc, int T);
 /// (Wave 4/9A, TLLX_LIVE_hc_msn=1|2|3) 1=hc_msn 1024t, 2=hc_msn_wide (T,n_mix+1), 3=hc_msn_batch (fn shared across T + 1-pass SMEM norm), bit-exact.
 void hc_msn_wide_set(bool on);
 void hc_msn_mode_set(int mode);
@@ -265,7 +272,13 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
                  int kfmt = kKvFp4p, bool tc = true, bool tile128 = false);
 /// (Wave 4, TLLX_LIVE_index_v7=1) Volta sm_70 FP16-WMMA tensor-core indexer for kKvFp4p (heads=32, hd=128).
 /// (Wave 4 / Wave 6, TLLX_LIVE_index_v7=0|1|2): 0=tile128 FP32, 1=Volta FP16 WMMA, 2=Volta INT8 __dp4a (62.8 TOPS).
+/// 3: mode 2's bits, the keys decoded in registers.
 void index_v7_set(int mode);
+/// index_score's FP32 kernel for kKvFp4p keys (hd 128) whatever is switched on: what the checks measure a mode against
+void index_score_ref(const float* q, const float* w, const void* k, int heads, int T, int n, const int* cand, int cand_stride,
+                     int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s);
+/// TLLX_LIVE_index_v7=3's kernel on this GPU: all 65,536 codewords, then its scores against mode 2's and the FP32 kernel's
+bool index_v7_check(int dev, cudaStream_t s, std::string& err);
 /// index_score_rows' keys a row each: row t's conversation's own array.  Passed by value with the launch, so the
 /// caller may fill the next layer's at once (#1743: a pinned host array uploaded with cudaMemcpyAsync and filled again
 /// for the next layer before the copy ran gave a row another layer's keys)
@@ -331,6 +344,8 @@ struct AttnRows {
 };
 /// (DS4_V7_WSYNC, live) the prompt's tensor-core attention (sparse_attn_v7_kernel) with phase 1 synchronised by warps
 void set_v7_wsync(bool on);
+/// (Wave 12, TLLX_LIVE_v7_h2=1, with pp_sparse_fp16) its compressed rows unpacked in packed FP16, not by FP32: the same bits
+void set_v7_h2(bool on);
 /// (Wave 7, TLLX_LIVE_pp_sparse_fp16=1) single-pass FP16 WMMA prefill sparse attention (halves WMMAs & regs on V100).
 void set_pp_sparse_fp16(bool on);
 /// (Wave 4, TLLX_LIVE_sparse_v2=1|2|3) 1=orig 128t FP32, 2=zero-spill 256t FP32, 3=Volta FP16-WMMA split-K tensor cores
@@ -359,6 +374,9 @@ bool sparse_v2_rows_takes(int T, int heads, const AttnScratch& scr);
 /// the unpacked window and sparse v2 (the mode set now) out of the rings, against the window buffer's - rings, backups and
 /// outputs, one conversation's windows and two conversations' where the scratch takes those, bit for bit
 bool direct_ring_check(int dev, cudaStream_t s, int heads, int sel_stride, const AttnScratch& scr, std::string& err);
+/// (TLLX_LIVE_sparse_v2=2 and up) the mode set now against mode 1's FP32, within the mode's tolerance: the window buffer and
+/// the rings, a few selected rows and 512 of them (true for mode 1, and where no window takes sparse v2)
+bool sparse_v2_check(int dev, cudaStream_t s, int heads, int sel_stride, const AttnScratch& scr, std::string& err);
 /// (rw: the window's rows from there, `win` unread - only where sparse_v2_takes said so)
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
@@ -514,6 +532,8 @@ struct Req {
     unsigned seq;
     int T;
     int na[2];   // lookahead: ahead[t][0 .. na[0]) the next layer's likely picks, ahead[t][kAhead1 ..) +na[1] the one after's
+    int x_fmt;   // (Wave 10, TLLX_LIVE_pub_fp16=1) 0: FP32 x[t], 1: FP16 x[t] (uint16_t packed in first half of x[t])
+    int pad_x[3];
     int ids[kWin][kPicks];
     float w[kWin][kPicks];
     int ahead[kWin][kAhead];
@@ -573,12 +593,26 @@ struct RoutePair {
     int x_sent = 0;   // (DS4_X_EARLY: req->x already copied by the router GEMV's launch - the kernel leaves it)
     int warp_topk = 0;   // (DS4_ROUTE_WARP: route_pair sets it)
     int x_vec = 0;       // (TLLX_LIVE_combine_vec: float4 stores to req->x)
+    int x_fp16 = 0;      // (Wave 10, TLLX_LIVE_pub_fp16=1: FP16 stores to req->x)
     unsigned* pub_cnt = nullptr;   // (DS4_PUB_FOLD: the device's arrival count, 0 between launches - the last block publishes)
     float prior = 0.0f;   // (DS4_ROUTE_PRIOR: route_publish's prior; 0 = none)
+    // (TLLX_LIVE_pub_fold=2) moe_win_group's outputs for this window's plan (MoeWin's fields), [T * kPicks] each, one
+    // more start, one count
+    unsigned long long* grp_ptr = nullptr;
+    int *grp_start = nullptr, *grp_ent = nullptr, *n_groups = nullptr;
 };
-bool route_pair(const RoutePair& a, cudaStream_t s);
+/// grouped (given and the grp_ fields set): whether the launch grouped the plan too - moe_win_group's launch is done.
+bool route_pair(const RoutePair& a, cudaStream_t s, bool* grouped = nullptr);
+/// (Wave 12) TLLX_LIVE_pub_fold: 0 DS4_PUB_FOLD's value, 1 / -1 on / off, 2 on and the plan grouped in the same launch.
+void route_pub_fold_set(int mode);
+/// (=2, before its first use) that launch against the ones it stands for, on GPU dev and stream s: false (err) where any
+/// byte differs.  dim: the model's; pub_cnt: the device's arrival count; group: moe_win_group's launch into g's grp_ fields.
+using GroupLaunch = void (*)(const RoutePair& g, cudaStream_t s);
+bool route_group_check(int dev, cudaStream_t s, int dim, float route_scale, unsigned* pub_cnt, GroupLaunch group, std::string& err);
 void set_resident_skip(float w, int k);
 void route_vec_set(bool on);
+/// (Wave 10, TLLX_LIVE_pub_fp16=1) write FP16 into req->x (halves GPU->host PCIe bytes; per-request x_fmt flag)
+void route_pub_fp16_set(bool on);
 /// Waits (one thread, on the device) until *seq_ptr == seq.
 void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s);
 /// (DS4_ATTN_PF) wait_seq with a read ahead beside it: block 0 waits for *seq_ptr == seq as wait_seq_kernel does, then
@@ -620,7 +654,7 @@ void moe_x_finish(float* acc, const long long* acc64, size_t n, cudaStream_t s);
 /// (DS4_CHUNK_CPU_MAX) acc[i] += y[i]; with acc64 (DS4_LANE_PARITY's exact sum) acc64[i] += round(y[i] 2^32) instead
 void add_rows_into(float* acc, long long* acc64, const float* y, size_t n, cudaStream_t s);
 void moe_combine(float* acc, const float* y, const int* pos, const float* w, int T, int k, int r0, int r1, int dim,
-                 cudaStream_t s);
+                 cudaStream_t s, const int* row_tok = nullptr);
 /// rows[t][0] = 1, the rest 0 (the first layer's pre-mix: stream 0).
 void init_pre(float* pre, int T, cudaStream_t s);
 

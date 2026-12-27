@@ -103,6 +103,8 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny = 0);
 // hw_wait: the stream waits for the CPU lane's answer in hardware where the driver takes it (eager launches only).
 void win_combine(const x3::WinArgs& a, cudaStream_t s, cudaEvent_t ready = nullptr, bool* valid = nullptr,
                  bool hw_wait = false);
+// Wait for *p == v on stream s and stamp *late = v when *p != v at wait entry (for resp_inline_dma / combine_side).
+void wait_late(const unsigned* p, unsigned v, unsigned* late, cudaStream_t s, bool hw_wait = false);
 // TLLX_LIVE_combine_vec (off by default): float4-vectorized mx_combine (4x fewer blocks and PCIe loads, bit-identical).
 void combine_vec_set(bool on);
 bool combine_vec_on();
@@ -115,6 +117,11 @@ void set_down(const x3::SetArgs& a, const uint16_t* h16, int ldh, float* y, int 
 /// (ggml's Q8_K): q[r][k] int8 and d[r][k / 32] (each 256's scale in its eight 32-blocks) - what the low-bit experts'
 /// kernels take (unless DS4_IQ_Q8K=0)
 void act_q8k(const float* x, int rows, int k, int8_t* q, float* d, cudaStream_t s);
+/// act_q8k with IQ1_S's sums per 32 values (sums [rows][k / 32], or null)
+void act_q8k(const float* x, int rows, int k, int8_t* q, float* d, int2* sums, cudaStream_t s);
+/// (Wave 13, TLLX_LIVE_hc_q8k) where win_experts on this stream keeps the window's x as Q8_K rows: a caller that writes
+/// them there itself (q, d and, unless null, sums) sets WinArgs::x_q8k.  false: these experts take no such rows
+bool win_x_room(const x3::ExpertLayout& lay, int T, int n_embd, int8_t*& q, float*& d, int2*& sums, cudaStream_t s);
 
 /// DS4_LANE_PARITY (MAYA_DS4_LANE_PARITY=1, off by default; mw00/project-maya#644): the low-bit experts' token kernels
 /// take exp_portable in their SwiGLU, and the CPU lane computes its low-bit experts in their arithmetic

@@ -5665,7 +5665,8 @@ class Service:
 
     def _tool_blocked(self, rep, tries, parallel=False):
         action = "removed from parallel calls" if parallel else "a note, the thinking steered away and on"
-        print(f"[maya] loop guard: `{rep.name}` again after {loop_guard.TOOL_NUDGES} notes ({rep.times} runs, the same "
+        notes = loop_guard.LOADED_BLOCK if rep.loaded else loop_guard.TOOL_NUDGES
+        print(f"[maya] loop guard: `{rep.name}` again after {notes} notes ({rep.times} runs, the same "
               f"result): blocked ({tries}. time in this answer), not run - {action}",
               flush=True)
         with self.status_lock:

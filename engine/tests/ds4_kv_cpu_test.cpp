@@ -1,13 +1,21 @@
 // tests/ds4_kv_cpu_test.cpp - parts of src/ds4/ds4_kernels.cu and ds4_sparse_v2.cuh themselves, run on the CPU
 // (tests/cuda_cpu), bit for bit against the kernels they replace.  No GPU, no model.
 //   fp8     every E4M3 code at every scale: the ring rows' new decode (v2_fp8x4) against ring_row_to_ext's BF16 value
+//   index   TLLX_LIVE_index_v7=3's register decode: all 65,536 codewords against E2M1's definition
 //   finish  the kernels cut to a vector's length (fin_tier) against the general one, every rounding, rope, packed rows
 //   comp    the compressor with its ratio known against the general one
 //   ring    TLLX_LIVE_direct_ring: kv_rows without the window's unpacked rows, then sparse v2 (its three modes) out of
 //           the ring, against kv_rows and the window buffer - one conversation, several, verify windows, a young ring
 //   ar2     TLLX_LIVE_ar2_one: both members' sums and fused hc_post against ar2_kernel's, on two OS threads; the two
 //           kernels in turns on the same words; small windows for 2^19 all-reduces, then a large one
-//   check   the checks the engine itself makes on its GPUs before it uses these kernels, their host parts included
+//   route   route_pair's launch with the publish and the plan's grouping folded in (TLLX_LIVE_pub_fold=1 / 2) against
+//           the launches they stand for: picks, weights, plan, the whole request, every group array
+//   v7      TLLX_LIVE_v7_h2: every pair of FP4 codes at every scale unpacked in FP16 against the FP32 path, then the
+//           prompt's tensor-core attention with it against without
+//   q8k     TLLX_LIVE_hc_q8k: hc_msn's norm block with the Q8_K rows of its x (both grids): ggml's rounding in plain C++
+//           on them, ties and an all-zero block among them, and every other output as without
+//   check   the checks the engine itself makes on its GPUs before it uses these kernels, their host parts included;
+//           check-v2-1 .. -5: those of sparse v2's modes (against FP32, and out of the rings), a full selection among them
 // ds4_kernels_cpu.inc: tools/ds4/cpu_test_parts.py's extract of ds4_kernels.cu
 #define DS4_CUDA_CPU 1
 #include "../src/ds4/ds4_kernels.cuh"
@@ -262,6 +270,27 @@ int attn_case(std::vector<Conv> cs, int lo, int mode, bool backups) {
     expect(finite, "the reference attention is not finite");
     expect(same(p0, p1) && same(o0, o1), "sparse v2 mode " + std::to_string(mode) + " out of the ring, " + std::to_string(nr) +
                                              " conversations, " + std::to_string(T) + " rows, first position " + std::to_string(cs[0].p0));
+    if (mode != 1) {
+        Buf<float> pref(p0.n), oref(o0.n);
+        pdl_launch(sparse_v2_rows_kernel, grid, kV2Threads, 0, nullptr, q.p(), ext.p(), ck, sel.p(), stride, a, kHeads, S, scale, pref.p());
+        pdl_launch(sparse_v2_combine_kernel<false>, dim3(kHeads, (unsigned) T), kThreads, 0, nullptr, (const float*) pref.p(), a, sink.p(),
+                   kHeads, S, oref.p(), Finish());
+        float max_abs = 0.0f, max_ref = 0.0f;
+        bool ok_fin = true;
+        for (size_t i = 0; i < o0.n; ++i) {
+            if (!std::isfinite(o1[i]) || !std::isfinite(oref[i])) {
+                ok_fin = false;
+                break;
+            }
+            max_abs = std::max(max_abs, std::fabs(o1[i] - oref[i]));
+            max_ref = std::max(max_ref, std::fabs(oref[i]));
+        }
+        const float rel_tol = mode == 2 ? 1e-4f : mode == 3 ? 2e-3f : 2.5e-2f;
+        const float tol = rel_tol * std::max(1.0f, max_ref);
+        expect(ok_fin && max_abs <= tol,
+               "sparse v2 mode " + std::to_string(mode) + " vs FP32 ref (max_abs=" + std::to_string(max_abs) +
+                   ", tol=" + std::to_string(tol) + ")");
+    }
     (void) rb;
     return 1;
 }
@@ -332,21 +361,27 @@ void test_ar2() {
     Pair P(D, 64);
     unsigned seq = 0;
     int runs = 0;
-    for (int T : {1, 4, 12, 24, 25}) {   // (25: 8000 float4s, just under kAr2OneMax)
+    for (int T : {1, 4, 12, 24, 25, 32, 48, 64}) {   // (25: 8000 float4s <= kAr2OneMax; 32..64: multi-block ar2_one)
         const Buf<float> x[2] = {noise((size_t) T * D, 30.0f), noise((size_t) T * D, 30.0f)};
         Buf<float> res = noise((size_t) T * 4 * D, 2.0f), post = noise((size_t) T * 8, 1.0f), comb = noise((size_t) T * 64, 1.0f);
         const Buf<float> want = ar_want(x, T * D);
+        ArGroup ag{};
+        ag.ar2 = 2, ag.slots = Pair::kSlots;
         for (bool fuse : {false, true}) {
             ArOut r = ar_run(P, x, res, post, comb, T, ++seq, 0, fuse);
             expect(std::memcmp(r.x[0].p(), const_cast<Buf<float>&>(want).p(), (size_t) T * D * 4) == 0, "ar2_kernel's sums");
             for (int nx : {1, 2, 4}) {
-                ArOut o = ar_run(P, x, res, post, comb, T, ++seq, nx, fuse);
+                ar2_one_set(nx);
+                const int use = ar2_one_blocks(ag, T * D / 4);
+                expect(use >= nx && use <= kAr2OneMaxBlocks, "ar2_one_blocks, " + std::to_string(T) + " rows, cfg " + std::to_string(nx));
+                ArOut o = ar_run(P, x, res, post, comb, T, ++seq, use, fuse);
                 expect(same(r.x[0], o.x[0]) && same(r.x[1], o.x[1]) && same(o.x[0], o.x[1]),
-                       "ar2_one's sums, " + std::to_string(T) + " rows, blocks " + std::to_string(nx));
+                       "ar2_one's sums, " + std::to_string(T) + " rows, blocks " + std::to_string(use));
                 expect(!fuse || (same(r.out[0], o.out[0]) && same(r.out[1], o.out[1])),
-                       "ar2_one's hc_post, " + std::to_string(T) + " rows, blocks " + std::to_string(nx));
+                       "ar2_one's hc_post, " + std::to_string(T) + " rows, blocks " + std::to_string(use));
                 ++runs;
             }
+            ar2_one_set(0);
         }
     }
     // the words of blocks that stood still for more than 2^19 all-reduces: a window of all 64 blocks waits all the same
@@ -367,25 +402,270 @@ void test_ar2() {
     std::printf("ar2: %d windows\n", runs);
 }
 
-void test_check() {
+// TLLX_LIVE_index_v7=3's decode, the formula the device runs (its PRMT as PTX defines it): every codeword against E2M1
+void test_index() {
+    constexpr float mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    int masked = 0;
+    for (uint32_t hw = 0; hw < 65536u; ++hw) {
+        uint32_t want = 0, signs = 0;
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t c = hw >> (4 * k) & 15u;
+            want |= (uint32_t) (uint8_t) (int8_t) ((c & 8u ? -2.0f : 2.0f) * mag[c & 7u]) << (8 * k);
+            signs |= (c & 8u ? 255u : 0u) << (8 * k);
+        }
+        expect((uint32_t) e2m1_prmt_x4(hw) == want, "index codeword " + std::to_string(hw));
+        expect(e2m1_sign_x4(hw) == signs, "index sign mask " + std::to_string(hw));
+        masked += __byte_perm(hw, hw << 4, 0x9d8cu) != signs;   // (what __byte_perm gives in its place)
+    }
+    expect(masked > 60000, "__byte_perm replicated signs: the stub is no longer CUDA's");
+    std::printf("index: 65536 codewords (%d of the sign masks wrong by __byte_perm)\n", masked);
+}
+
+struct LateNull {   // (the null stream's fills and uploads land as late as CUDA lets them: a check may not count on them)
+    LateNull() { cuda_cpu::late_null() = true; }
+    ~LateNull() { cuda_cpu::null_land(), cuda_cpu::late_null() = false; }
+};
+// the checks of sparse v2's modes, each a part of its own (check-v2-1 .. check-v2-5)
+void test_check_v2(int mode) {
     std::string err;
-    const auto pass = [&](bool ok, const std::string& what) { expect(ok, what + ": " + err), err.clear(); };
-    pass(tiers_check(0, nullptr, err), "tiers_check");
-    pass(tiers_on(), "tiers_check left the general kernels on");
-    AttnScratch scr;   // (as the model allocates it: 7 queries' rows, and the partials of 8 fixed splits)
-    constexpr int kSel = 96, kHd = 512, kNh = 32, kSplits = 8;
+    const LateNull late;
+    const auto pass = [&](bool ok, const std::string& what) { expect(ok, what + ", mode " + std::to_string(mode) + ": " + err), err.clear(); };
+    AttnScratch scr;   // (as the model allocates it: 7 queries' rows, and the partials of the fixed splits)
+    constexpr int kSel = 512, kHd = 512, kNh = 32, kSplits = 16;   // (a full selection, over production's splits)
+    sparse_v2_splits_set(kSplits);
     Buf<uint16_t> rows((size_t) kAttnScratchT * kSel * kHd);
     Buf<float> v2((size_t) kSplits * (kNh / kV2Heads) * kWin * kV2Slot);
     scr.rows = rows.p(), scr.max_t = kAttnScratchT, scr.cap = kSel, scr.v2 = v2.p(), scr.v2_floats = v2.n;
-    for (int mode : {1, 2, 3, 4, 5}) {
-        sparse_v2_mode_set(mode);
-        pass(direct_ring_check(0, nullptr, kNh, kSel, scr, err), "direct_ring_check, mode " + std::to_string(mode));
-    }
+    sparse_v2_mode_set(mode);
+    pass(sparse_v2_check(0, nullptr, kNh, kSel, scr, err), "sparse_v2_check");
+    pass(direct_ring_check(0, nullptr, kNh, kSel, scr, err), "direct_ring_check");
+    expect(g_sparse_v2_mode.load() == mode, "the checks left another sparse v2 mode on");
+    sparse_v2_splits_set(0);
+}
+
+void groups_of(const unsigned long long* plan, int T, int k, unsigned long long* gp, int* gs, int* ge, int* ng);
+void test_check() {
+    std::string err;
+    const LateNull late;
+    const auto pass = [&](bool ok, const std::string& what) { expect(ok, what + ": " + err), err.clear(); };
+    pass(tiers_check(0, nullptr, err), "tiers_check");
+    pass(tiers_on(), "tiers_check left the general kernels on");
+    pass(index_v7_check(0, nullptr, err), "index_v7_check");
     const int devs[2] = {0, 1};
     const cudaStream_t s[2] = {nullptr, nullptr};
     for (int nx : {1, 2, 4}) pass(ar2_one_check(devs, s, nx, err), "ar2_one_check, blocks " + std::to_string(nx));
     pass(g_ar2_one.load() == 0, "ar2_one_check left its switch on");
+    unsigned count = 0;
+    const auto group = [](const RoutePair& a, cudaStream_t) { groups_of(a.plan_ptr, a.T, a.k, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups); };
+    for (int dim : {1024, 5120}) pass(route_group_check(0, nullptr, dim, 1.5f, &count, group, err), "route_group_check, " + std::to_string(dim) + " wide");
+    pass(g_route_pub_fold.load() == 0, "route_group_check left its switch on");
+    // (and it does look: a grouping that swaps two entries is found, and named)
+    const auto wrong = [](const RoutePair& a, cudaStream_t) {
+        groups_of(a.plan_ptr, a.T, a.k, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups);
+        if (*a.n_groups > 1) std::swap(a.grp_ent[0], a.grp_ent[1]);
+    };
+    expect(!route_group_check(0, nullptr, 1024, 1.5f, &count, wrong, err) && err.find("the groups' entries") != std::string::npos,
+           "route_group_check misses a wrong group: " + err);
     std::printf("check: the engine's own checks pass\n");
+}
+void test_v7() {
+    long long pairs = 0;
+    const __half one = __float2half_rn(1024.0f);
+    for (unsigned sc = 0; sc < 256; ++sc) {
+        if ((sc & 0x7fu) == 0x7fu) continue;   // (a NaN: the packer saturates, none is written)
+        const float ks = e4m3_value((uint8_t) sc) * (16384.0f * kV7RowScale);
+        const __half k = __half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) sc, __NV_E4M3));
+        for (unsigned two = 0; two < 256; ++two, ++pairs) {
+            const __half2 a = __floats2half2_rn(e2m1_val14(two) * ks, e2m1_val14(two >> 4) * ks);
+            const __half2 b = v7_fp4_pair(two | (unsigned) (rng() << 8), __halves2half2(one, one), __halves2half2(k, k));
+            expect(std::memcmp(&a, &b, sizeof a) == 0, "v7: codes " + std::to_string(two) + " at scale " + std::to_string(sc));
+        }
+    }
+    const int d = 512, heads = 16, W = 128, stride = 512, rows = 900;
+    const size_t crow = kv_row_bytes(kKvFp4, d);
+    for (int run = 0; run < 4; ++run) {
+        const int T = 3, kcap = run == 0 ? 512 : 100 + 137 * run;
+        Buf<float> q = noise((size_t) T * heads * d, 1.0f), sink = noise(heads, 0.5f), w32 = noise((size_t) (W + T) * d, 3.0f);
+        Buf<uint16_t> win((size_t) (W + T) * d);
+        for (size_t i = 0; i < win.n; ++i) {
+            uint32_t u;
+            std::memcpy(&u, &w32[i], 4);
+            win[i] = (uint16_t) (u >> 16);
+        }
+        Buf<uint8_t> ckv((size_t) rows * crow);
+        for (size_t i = 0; i < ckv.n; ++i) {
+            ckv[i] = (uint8_t) rng();
+            if (i % crow >= 256) ckv[i] = (uint8_t) (rng() % 0x60u);   // (scales of any size, some subnormal)
+        }
+        Buf<int> sel((size_t) T * stride);
+        for (size_t i = 0; i < sel.n; ++i) sel[i] = (int) (rng() % (unsigned) rows);
+        AttnRows ar{};
+        ar.gen = 1, ar.win = W, ar.R = 4, ar.kcap = kcap, ar.p0 = run == 3 ? 900 : 5000;
+        std::vector<Buf<float>> out;
+        for (int b = 0; b < 2; ++b) {
+            out.emplace_back((size_t) T * heads * d);
+            const dim3 grid(1, T);
+            const auto go = [&](auto kern) {
+                pdl_launch(kern, grid, dim3(kV7Threads), kV7Smem, 0, q.p(), win.p(), (const uint8_t*) ckv.p(), sel.p(), stride,
+                           ar, sink.p(), heads, 0.044194173f, out.back().p());
+            };
+            if (b == 0) go(sparse_attn_v7_kernel<true, true>);
+            else go(sparse_attn_v7_kernel<true, true, true>);
+        }
+        bool finite = true, some = false;
+        for (size_t i = 0; i < out[0].n; ++i) finite = finite && std::isfinite(out[0][i]), some = some || out[0][i] != 0.0f;
+        expect(finite && some, "v7: finite, not all zero (run " + std::to_string(run) + ")");
+        expect(same(out[0], out[1]), "v7: the attention's bits (run " + std::to_string(run) + ")");
+    }
+    std::printf("v7: %lld pairs of codes, 4 chunks\n", pairs);
+}
+// moe_win_group_kernel's groups (glm_fast.cu), on the host: by expert in order of first appearance, members in entry order
+void groups_of(const unsigned long long* plan, int T, int k, unsigned long long* gp, int* gs, int* ge, int* ng) {
+    std::vector<std::vector<int>> mem;
+    *ng = 0;
+    for (int e = 0; e < T * kPicks; ++e) {
+        if (e % kPicks >= k || plan[e] == 0ull) continue;
+        int g = 0;
+        while (g < *ng && gp[g] != plan[e]) ++g;
+        if (g == *ng) gp[(*ng)++] = plan[e], mem.emplace_back();
+        mem[(size_t) g].push_back(e);
+    }
+    int at = 0;
+    for (int g = 0; g < *ng; ++g) {
+        gs[g] = at;
+        for (int e : mem[(size_t) g]) ge[at++] = e;
+    }
+    gs[*ng] = at;
+}
+void test_route() {
+    const int n = 256, D = 1024;
+    struct Out {
+        int idx[kWin * kPicks];
+        float w[kWin * kPicks];
+        unsigned long long plan[kWin * kPicks], gp[kWin * kPicks];
+        int gs[kWin * kPicks + 1], ge[kWin * kPicks], ng;
+        Req req;
+    };
+    int most = 0, shared = 0;
+    for (int run = 0; run < 60; ++run) {
+        const int T = run % 10 == 9 ? kWin : 1 + (int) (rng() % (unsigned) kWin), k = run % 7 == 6 ? 8 : 6;
+        const bool pair = run % 3 == 0, warp = run % 2 == 0;
+        Buf<float> lg = noise((size_t) kWin * 1024, 2.0f), la = noise((size_t) kWin * 1024, 2.0f), x = noise((size_t) kWin * D, 1.0f);
+        Buf<float> bias = noise(1024, 0.02f);
+        for (int t = 1; t < T; ++t)   // (rows that share picks)
+            if (rng() % 3 != 0)
+                for (int i = 0; i < n; ++i)
+                    if (rng() % 64 != 0) lg[(size_t) t * 1024 + i] = lg[(size_t) (t - 1) * 1024 + i];
+        std::vector<unsigned long long> vram((size_t) n);
+        for (int i = 0; i < n; ++i) vram[(size_t) i] = run % 12 == 11 || rng() % 5 == 0 ? 0ull : 0x100000ull + (unsigned long long) i * 4096;
+        std::vector<Out> o(3);
+        std::memset(o.data(), 0xA5, sizeof(Out) * 3);
+        unsigned cnt = 0;
+        for (int b = 0; b < 3; ++b) {
+            RoutePair a;
+            a.logits = lg.p(), a.bias = bias.p(), a.n = n, a.k = k, a.route_scale = 1.5f, a.vram = vram.data();
+            a.x = x.p(), a.dim = D, a.idx = o[b].idx, a.w = o[b].w, a.plan_ptr = o[b].plan, a.req = &o[b].req;
+            a.seq = 900u + (unsigned) run, a.T = T, a.warp_topk = warp, a.na0 = pair ? 6 : 0;
+            if (pair) a.a_logits = la.p(), a.a_bias = bias.p(), a.a_n = n, a.m = 6;
+            const dim3 grid(pair ? 2 : 1, T);
+            if (b > 0) a.pub_cnt = &cnt;
+            if (b == 2) a.grp_ptr = o[b].gp, a.grp_start = o[b].gs, a.grp_ent = o[b].ge, a.n_groups = &o[b].ng;
+            if (b == 2) raw_launch(route_pair_group_kernel, grid, dim3(512), 0, 0, a);
+            else raw_launch(route_pair_kernel, grid, dim3(512), 0, 0, a);
+            if (b == 0) raw_launch(publish_kernel, dim3(1), dim3(1), 0, 0, a.req, T, a.seq, a.na0, 0, (Resp*) nullptr, (int*) nullptr,
+                                   (const unsigned*) nullptr, 0);
+            if (b < 2) groups_of(o[b].plan, T, k, o[b].gp, o[b].gs, o[b].ge, &o[b].ng);
+            expect(cnt == 0, "route: the arrival count back at zero");
+            expect(o[b].req.seq == a.seq && o[b].req.T == T, "route: the request published");
+        }
+        const std::string at = " (run " + std::to_string(run) + ", " + std::to_string(T) + " rows)";
+        expect(std::memcmp(&o[0], &o[1], sizeof(Out)) == 0, "route: the publish folded in" + at);
+        expect(std::memcmp(&o[0], &o[2], sizeof(Out)) == 0, "route: the publish and the groups folded in" + at);
+        most = std::max(most, o[0].ng);
+        shared += o[0].gs[o[0].ng] - o[0].ng;
+    }
+    expect(most > 40 && shared > 100, "route: windows with many groups and shared experts");
+    std::printf("route: 60 windows, up to %d groups, %d shared entries\n", most, shared);
+}
+}  // namespace
+}  // namespace maya::ds4
+
+namespace maya::ds4 {
+namespace {
+// quantize_row_q8_K_ref on one row, the scale in each of a block's eight 32s, and IQ1_S's sums
+void q8k_ref(const float* x, int dim, int8_t* q, float* d, int2* sums) {
+    for (int b = 0; b < dim; b += 256) {
+        float mx = 0.0f, am = 0.0f;
+        for (int j = 0; j < 256; ++j)
+            if (std::fabs(x[b + j]) > am) am = std::fabs(x[b + j]), mx = x[b + j];
+        const float is = am > 0.0f ? -127.0f / mx : 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            int sum = 0;
+            for (int j = b + 32 * k; j < b + 32 * k + 32; ++j) {
+                const volatile float p = is * x[j];
+                q[j] = am > 0.0f ? (int8_t) std::min(127, (int) std::nearbyintf(p)) : (int8_t) 0;
+                sum += q[j];
+            }
+            d[b / 32 + k] = am > 0.0f ? 1.0f / is : 0.0f;
+            sums[b / 32 + k] = make_int2(-14 * sum, -18 * sum);
+        }
+    }
+}
+void test_q8k() {
+    int runs = 0;
+    for (const auto& [dim, T, mode] : {std::array{2560, 3, 2}, std::array{5120, 2, 3}, std::array{1024, 6, 3}, std::array{1280, 2, 2}}) {
+        const int H = 4, NM = 24, hd = H * dim;
+        Buf<float> h = noise((size_t) T * hd, 2.0f), fn = noise((size_t) NM * hd, 0.01f), lag = noise((size_t) T * 8, 1.0f), w = noise((size_t) dim, 1.0f);
+        for (int t = 0; t < T; ++t)
+            for (int s = 0; s < H; ++s)
+                for (int e = 0; e < 512; ++e) {   // block 0: +-2 at many places, the first one's sign the scale's; block 1: zeros
+                    float& v = h[(size_t) (t * H + s) * dim + e];
+                    v = e >= 256 || s > 0 ? 0.0f : e % 7 == 3 ? (e * 13 + t) % 5 < 2 ? -2.0f : 2.0f : 0.25f * v;
+                }
+        for (int e = 0; e < 512; ++e) w[(size_t) e] = 1.0f;
+        const float scale[3] = {1.0f, 0.5f, 0.7f};
+        Buf<float> base = noise(32, 0.5f);
+        struct Out {
+            Buf<float> mix, pre, post, comb, x, qd, kd;
+            Buf<int8_t> q, kq;
+            Buf<int2> ks;
+            Buf<unsigned> cnt;
+        } o[2];
+        for (int k = 0; k < 2; ++k) {
+            Out& u = o[k];
+            const size_t n = (size_t) T;
+            u.mix = Buf<float>(n * 32), u.pre = Buf<float>(n * 8), u.post = Buf<float>(n * 8), u.comb = Buf<float>(n * 64);
+            u.x = Buf<float>(n * dim), u.qd = Buf<float>(n * dim / 32), u.kd = Buf<float>(n * dim / 32);
+            u.q = Buf<int8_t>(n * dim), u.kq = Buf<int8_t>(n * dim), u.ks = Buf<int2>(n * dim / 32), u.cnt = Buf<unsigned>(n);
+            HcMsn a;
+            a.fn = fn.p(), a.n_mix = NM, a.mix_eps = 1e-6f, a.cnt = u.cnt.p();
+            a.f.mixes = u.mix.p(), a.f.scale = scale, a.f.base = base.p(), a.f.hc = H, a.f.iters = 3, a.f.hc_eps = 1e-6f;
+            a.f.pre = u.pre.p(), a.f.post = u.post.p(), a.f.comb = u.comb.p(), a.f.h = h.p(), a.f.mix = lag.p(), a.f.w = w.p();
+            a.f.dim = dim, a.f.eps = 1e-6f, a.f.x = u.x.p(), a.f.q = u.q.p(), a.f.qd = u.qd.p(), a.f.q8_planes = 1;
+            a.kq = u.kq.p(), a.kd = u.kd.p(), a.ks = u.ks.p();
+            const dim3 wide((unsigned) T, NM + 1);
+            const unsigned one = (unsigned) (NM * ((T + 7) / 8) + T);
+            if (mode == 2 && k) pdl_launch(hc_msn_wide_kernel<float, true>, wide, kThreads, 0, nullptr, a, a.fn);
+            else if (mode == 2) pdl_launch(hc_msn_wide_kernel<float>, wide, kThreads, 0, nullptr, a, a.fn);
+            else if (k) pdl_launch(hc_msn_batch_kernel<float, 8, true>, one, kThreads, 0, nullptr, a, a.fn, T);
+            else pdl_launch(hc_msn_batch_kernel<float, 8>, one, kThreads, 0, nullptr, a, a.fn, T);
+            ++runs;
+        }
+        for (int t = 0; t < T; ++t)
+            q8k_ref(o[0].x.p() + (size_t) t * dim, dim, o[0].kq.p() + (size_t) t * dim, o[0].kd.p() + (size_t) t * dim / 32,
+                    o[0].ks.p() + (size_t) t * dim / 32);
+        const std::string at = "q8k: " + std::to_string(dim) + " wide, " + std::to_string(T) + " rows, grid " + std::to_string(mode);
+        expect(same(o[0].mix, o[1].mix) && same(o[0].pre, o[1].pre) && same(o[0].post, o[1].post) && same(o[0].comb, o[1].comb) &&
+                   same(o[0].x, o[1].x) && same(o[0].q, o[1].q) && same(o[0].qd, o[1].qd) && same(o[0].cnt, o[1].cnt),
+               at + ": an old output");
+        expect(same(o[0].kq, o[1].kq), at + ": the int8 rows");
+        expect(same(o[0].kd, o[1].kd), at + ": the scales");
+        expect(same(o[0].ks, o[1].ks), at + ": the sums");
+        int used = 0;
+        for (size_t i = 0; i < o[1].kq.n; ++i) used += o[1].kq[i] != 0;
+        expect(used > (int) o[1].kq.n / 5, at + ": hardly any value");
+    }
+    std::printf("q8k: %d launches\n", runs);
 }
 }  // namespace
 }  // namespace maya::ds4
@@ -397,13 +677,19 @@ int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     const auto want = [&](const char* n) { return only.empty() || only == n; };
     if (want("fp8")) test_fp8();
+    if (want("index")) test_index();
     for (unsigned seed : {1u, 2u}) {   // (two interleavings of a block's threads)
         cuda_cpu::seed() = seed;
         if (want("finish")) test_finish();
         if (want("comp")) test_comp();
         if (want("ring")) test_ring();
         if (want("ar2")) test_ar2();
+        if (want("route")) test_route();
+        if (want("v7")) test_v7();
+        if (want("q8k")) test_q8k();
         if (want("check")) test_check();
+        for (int mode = 1; mode <= 5; ++mode)
+            if (want(("check-v2-" + std::to_string(mode)).c_str())) test_check_v2(mode);
     }
     if (g_fail) return std::printf("%d failures\n", g_fail), 1;
     std::printf("bit for bit\n");

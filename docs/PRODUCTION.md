@@ -1,6 +1,6 @@
 # Production configuration
 
-What the production box runs, read on **25 December 2026, after the Wave 8 rollout of `3a81da3` / `b170271` (15:59 UTC)**, and how to build the engine binary. Keys,
+What the production box runs, read on **27 December 2026**. The build is `d64bc02`, live since 26 December, 15:03 UTC, and how to build the engine binary. Keys,
 tokens and other secrets are left out on purpose. Update this file with every production change.
 
 ## Box
@@ -18,9 +18,9 @@ tokens and other secrets are left out on purpose. Update this file with every pr
 
 | | |
 |---|---|
-| Image | `tllx-ds4-bridge:wave8-3a81da33481d`, image ID `sha256:1faee3e452cfe3132d8e0d429788923246dd5f8f725850fb95d3ddd4e8ae4150` |
-| Binary | `/opt/maya/build/maya-ds4`, SHA256 `27c25e68c55f057ca45103e02802c7da0f28c83dc1488fd8ccf03189d4e16694`, build ID `ee53614-sf3` |
-| Source | [3a81da3](https://github.com/luis-7654/voltaseek/commit/3a81da33481d) (merged on `main` at [b170271](https://github.com/luis-7654/voltaseek/commit/b170271)), built by the `prod-sm70` workflow (Wave 8 on `main`). |
+| Image | `tllx-ds4-bridge:wave14fix-d64bc02da86b`, image ID `sha256:340f23e7885b9c656b75b10880b7f721005195319c0d865c6a5578950174a014` |
+| Binary | `/opt/maya/build/maya-ds4`, SHA256 `9d15ab36e3abf9188bd160c4a45810d0c7a8b556499f4a46f0943c4032285a6c`, build ID `ee53614-sf3` |
+| Source | [d64bc02](https://github.com/luis-7654/voltaseek/commit/d64bc02), built by the [`prod-sm70` workflow](https://github.com/luis-7654/voltaseek/actions/runs/51962451529) |
 | Concurrent slots | Three in the engine, bridge, readiness check, backend and Console worker. The launch file is mounted read-only. |
 | Container cpuset | `0-12,14-26,28-35,42-49` (42 logical CPUs) |
 | CPU lane | 38 threads (`--cpu-threads 38`) over `MAYA_DS4_CPU_LANE_CPUS` (both sockets, SMT pairs), `MAYA_DS4_CPU_LANE=smt` |
@@ -50,16 +50,18 @@ DS4_COPY_PIN=0
 DS4_COPY_REFILL_MB=8192
 DS4_COPY_THREADS=2
 DS4_DECODE_TRIM=15
+DS4_DRAFT_VRAM=69,50,23
 DS4_DSPARK_CHAIN=0
 DS4_DSPARK_CONF=0.30
 DS4_DSPARK_SAMPLE=1
 DS4_EG_LATE0=1
 DS4_EG_PRIO=1
-DS4_ENGRAM_CACHE_MB=7168
+DS4_EG_TP2=1
+DS4_ENGRAM_CACHE_MB=10240
 DS4_ENGRAM_HINT=1
 DS4_ENGRAM_PREFETCH=1
 DS4_ENGRAM_PREFETCH_CHUNKS=-1
-DS4_ENGRAM_THREADS=32
+DS4_ENGRAM_THREADS=16
 DS4_FLOW_COPY_DMA=0
 DS4_FLOW_CPU_MAX_ROWS=14000
 DS4_FLOW_CPU_MAX_TOKS=10
@@ -67,6 +69,8 @@ DS4_FLOW_LM_CHUNKS=0
 DS4_FLOW_STATS=1
 DS4_FLOW_TP=1
 DS4_HC_FP16=1
+DS4_HEAD_COLS=16
+DS4_HEAD_SHARES=off
 DS4_LANE_PIPE=1
 DS4_LANE_RESP_DMA=1
 DS4_LIVE_TUNE=/data/UD-IQ1_M/maya-ds4/slots/live_tune.env
@@ -78,6 +82,7 @@ DS4_LOOKUP_STATS=1
 DS4_MARKOV_Q8=1
 DS4_PLACE_COST_W=1
 DS4_PROMPT_KEEP_MIN=6
+DS4_PROMPT_PICK_LEN=256
 DS4_PROMPT_ROUTE_PRIOR=0.25
 DS4_PROMPT_SINGLETON_TOKS=0
 DS4_PROMPT_SKIP_LIGHT=0
@@ -87,6 +92,7 @@ DS4_PROMPT_TOPK_TO=19
 DS4_PUB_FOLD=1
 DS4_Q6K_REPACK=1
 DS4_RAM_MARGIN_GB=3
+DS4_REQS_NUMA=1
 DS4_RESPS_NUMA=1
 DS4_REUSE_CHECK=1
 DS4_RING_MB=26,392
@@ -165,7 +171,7 @@ MAYA_DS4_SKIP_KEEP_MIN=2
 MAYA_DS4_SKIP_TOPP=0
 MAYA_DS4_SLOT_CAP=24
 MAYA_DS4_SLOT_KEEP=1
-MAYA_DS4_SLOT_RAM_GB=2
+MAYA_DS4_SLOT_RAM_GB=3
 MAYA_DS4_SLOT_RATES=1
 MAYA_DS4_STATIC_FIRST=1
 MAYA_DS4_TP_GGUF_UNEVEN=1
@@ -187,7 +193,7 @@ TLLX_PREWARM=1
 ### Live-tune file
 
 `DS4_LIVE_TUNE` is read between requests. These are its active entries on
-25 December (after Wave 8 rollout). The [Q6_K_R comparison](data/2026-12-21-q6k-production/) used FLy 0 for
+27 December. The [Q6_K_R comparison](data/2026-12-21-q6k-production/) used FLy 0 for
 the greedy response checks and the production value of 1 for timing.
 
 ```sh
@@ -225,7 +231,6 @@ TLLX_LIVE_index_tile128=1
 TLLX_LIVE_n8_hc=1
 TLLX_LIVE_q6k_repack_rows=1
 TLLX_LIVE_q6k_repack_tail=0
-TLLX_LIVE_sparse_v2=1
 TLLX_LIVE_lane_pipefill=1
 DS4_DSPARK_CONF=0.20
 MAYA_DS4_PREFIX_PIN_CACHE=1
@@ -238,7 +243,6 @@ DS4_W4_SUM_ROWS=1
 DS4_VA_MB=256
 DS4_PF_CACHE=512
 DS4_PF_RECENT=0.7
-TLLX_LIVE_shared_side=1
 DS4_EG_LATE_TP1CH=1
 DS4_PP_LASTPICK_SKIP=1
 DS4_V7_WSYNC=1
@@ -246,7 +250,6 @@ DS4_FLOW_X_ROWS=1
 TLLX_LIVE_multi_graphs=0
 DS4_W4_SPLIT=1
 DS4_W4_SPLIT_CCL=1
-TLLX_LIVE_gpu_trace=0
 TLLX_LIVE_host_timing=0
 MAYA_DS4_DRAFT_FAIR=1
 TLLX_LIVE_multi_finish=1
@@ -268,29 +271,18 @@ TLLX_LIVE_skip_auto=60
 TLLX_LIVE_skip_join=1
 TLLX_LIVE_skip_size=1
 MAYA_DS4_VERIFY_CONF=1
-TLLX_LIVE_one_stream=2
 TLLX_LIVE_room_cache=1
 TLLX_LIVE_solo_eager=1
-TLLX_LIVE_rows_few=1
 TLLX_LIVE_q8k_fast=1
 DS4_AR_POST=1
 DS4_KV_ONE=1
 DS4_FIN_FOLD=1
-TLLX_LIVE_combine_vec=1
-TLLX_LIVE_eg_early=1
-TLLX_LIVE_mk_sample=1
-DS4_PP_AR_POST=1
-TLLX_LIVE_router_fast=3
-TLLX_LIVE_hc_msn=2
-TLLX_LIVE_tp_balance=5
-TLLX_LIVE_lane_tail=1
-TLLX_LIVE_smt_sched=1
 TLLX_LIVE_q6r_stage=1
 TLLX_LIVE_q6r_v5=2
 TLLX_LIVE_direct_ring=1
 TLLX_LIVE_fly_gpu=1
 TLLX_LIVE_sparse_v2=4
-TLLX_LIVE_index_v7=2
+TLLX_LIVE_v2_splits=16
 TLLX_LIVE_ahead_off=1
 TLLX_LIVE_launch_free=1
 DS4_PP_AR2=2
@@ -299,8 +291,6 @@ TLLX_LIVE_pp_sparse_fp16=1
 MAYA_DS4_NUMA_HQ=1
 TLLX_LIVE_rows_few=1
 DS4_EG_JOINT=1
-TLLX_LIVE_eg_early=2
-TLLX_LIVE_ar2_one=1
 TLLX_LIVE_q8r_rows=1
 TLLX_LIVE_n8_pair=1
 TLLX_LIVE_n8_sign=1
@@ -309,6 +299,59 @@ TLLX_LIVE_iq_act_copy=1
 TLLX_LIVE_iq2_one=1
 TLLX_LIVE_iq1_one=1
 TLLX_LIVE_iq1_fast8=1
+TLLX_LIVE_hc_msn=2
+DS4_LOOKUP_THINK=0
+TLLX_LIVE_one_stream=2
+TLLX_LIVE_shared_side=1
+TLLX_LIVE_lane_tail=1
+TLLX_LIVE_smt_sched=1
+TLLX_LIVE_combine_vec=1
+TLLX_LIVE_mk_sample=1
+TLLX_LIVE_router_fast=3
+TLLX_LIVE_iq_dn_pass=0
+TLLX_LIVE_iq_ne2_cap=0
+TLLX_LIVE_iq_act_planar=0
+TLLX_LIVE_cpu_numa_fast=0
+TLLX_LIVE_pub_fp16=0
+TLLX_LIVE_lane_small=0,0,2
+TLLX_LIVE_read_spin=0
+TLLX_LIVE_rows_wide=0
+DS4_AR_SLAB2=0
+TLLX_LIVE_pipe_min_t=-2
+TLLX_LIVE_tp_balance=21
+TLLX_LIVE_q6r_wide=1
+TLLX_LIVE_kv_pack=1
+TLLX_LIVE_index_v7=2
+TLLX_LIVE_iq_gu_pass=1
+TLLX_LIVE_dhand_f16=0
+TLLX_LIVE_verify_nosync=1
+TLLX_LIVE_ar2_one=4
+TLLX_LIVE_mk_dp4a=1
+TLLX_LIVE_draft_lazy_tp=1
+TLLX_LIVE_local_tap=1
+TLLX_LIVE_lane_steal=4
+TLLX_LIVE_reader_free=1
+TLLX_LIVE_ar2_backoff=1
+TLLX_LIVE_wait_hw=1
+TLLX_LIVE_resp_inline_dma=1
+TLLX_LIVE_route_solo_fuse=1
+TLLX_LIVE_lane_sum=2
+TLLX_LIVE_eg_early=4
+TLLX_LIVE_v7_h2=1
+TLLX_LIVE_iq_lean=1
+TLLX_LIVE_combine_fp16=0
+DS4_FAT_ROWS=128
+DS4_ATTN_W16=1
+DS4_INDEX_W16=1
+DS4_PP_AR_POST=1
+TLLX_LIVE_pp_dec=1
+TLLX_LIVE_pp_lane_sum=1
+TLLX_LIVE_iq1_fast=1
+TLLX_LIVE_pub_fold=2
+TLLX_LIVE_hc_q8k=1
+DS4_PP_PROF=0
+TLLX_LIVE_gpu_trace=0
+MAYA_DS4_FLY_WINDOW=1
 ```
 
 The eight entries before `MAYA_DS4_SOLO_COPY` select [configuration C](data/2026-12-21-verify-prefix/).
@@ -316,8 +359,7 @@ The eight entries before `MAYA_DS4_SOLO_COPY` select [configuration C](data/2026
 DSpark draws a full block. During shared decode the engine adapts how much
 of each block to verify. Solo keeps the original width. Bridge preflight
 reuse and the extra switches in D stay off. Restore the earlier live settings
-between request groups to disable these eight. A full rollback also restores
-the previous image `main-5a34eb0ddebb`.
+between request groups to disable these eight.
 
 `MAYA_DS4_VERIFY_CONF=1` checks the proposals of two and three users only as far
 as the drafter's confidence [pays for a row](data/2026-12-22-conf-verify/). The
@@ -329,18 +371,26 @@ without a restart.
 After the [Dec 21 comparison](data/2026-12-21-q6k-production/), production runs with both Q6_K_R switches enabled.
 Set either live key to `0` to restore its original path. Full DSpark and the cache identity are unchanged.
 
-The entries from `TLLX_LIVE_rows_few` to `DS4_PP_AR_POST` are on since 23 December, 12:06 UTC
-([measurements](data/2026-12-23-v100-decode-prefill/)), those from `TLLX_LIVE_router_fast` on since 19:15 UTC
-([measurements](data/2026-12-23-wave5/)). Removing a line turns it off without a restart. They give the same bits as
-before; only `TLLX_LIVE_tp_balance` may change FP16 rounding between the cards. `DS4_PP_AR2=2` is **off**: it reads long
-prompts about 14 % faster, but rounds the prompt's all-reduce to FP16, so it waits for the owner's word.
+The later entries came with the waves of 23 to 26 December ([history](HISTORY.md)). Removing a line turns it off without
+a restart. Most give the same bits as before. These do not:
+
+- `TLLX_LIVE_sparse_v2=4` and `TLLX_LIVE_pp_sparse_fp16=1` compute the sparse attention in FP16, in decode and in prompts.
+- `DS4_PP_AR2=2` rounds the prompt's all-reduce to FP16. It reads long prompts about 14 % faster.
+- `DS4_W4_SPLIT=1` splits the tail of a prompt, `TLLX_LIVE_tp_balance=21` moves FP16 rounding between the cards.
+
+Off on purpose since 26 December: `TLLX_LIVE_combine_fp16`, `TLLX_LIVE_dhand_f16` and `DS4_LOOKUP_THINK`.
+`TLLX_LIVE_index_v7` stays on 2. [Mode 3](BUGS.md) is repaired (B11), but brought no speed in `w135`.
 
 `TLLX_LIVE_one_stream=2`, `room_cache` and `solo_eager` came on [22 December](data/2026-12-22-v100-decode/). The CUDA graphs
 are off, so going back to graph replay needs a restart.
 
-**VRAM is tight:** 103 MiB were free on GPU 0 and 515 MiB on GPU 1 after a 99,314-token prompt beside two other users.
-`MAYA_DS4_IQ_REPACK=1` brings no speed and can go to 0 at the next restart. The way back is `main-7a99e61ece78` with the
-Compose, launch, lifecycle and live-tune files in `/root/ds4-backup-w119-layout-261223`.
+**VRAM is tight:** 103 MiB were free on GPU 0 and 129 MiB on GPU 1 on 27 December. The way back is the image
+`tllx-ds4-bridge:wave14fix-79cd294e345b` with the Compose, launch, lifecycle and live-tune files in
+`/root/ds4-backup-261226-d64bc02`.
+
+**Before a restart** after long uptime, expert exchanges may have moved more than `DS4_COPY_REFILL_MB` out of RAM. The
+engine then refuses to start ([B13](BUGS.md)). Since 27 December, 00:08 UTC production starts from an `expert-profile.bin` that puts
+the experts missing in RAM on the GPUs. The profile has to be made again before the next restart.
 
 Live since 19 Dec 2026 (see [the windows' results](results/2026-12-19-claude24/README.md)):
 `TLLX_LIVE_index_tile128=1` (indexer −0.19 ms a step) and `TLLX_LIVE_n8_hc=1` (combine −0.27 ms a step) since 15:40 UTC,
@@ -349,9 +399,9 @@ step) and `TLLX_LIVE_sparse_v2=1` (sparse attention 8.19 → 3.87 ms a step) sin
 bit-identical: it changes the summation order in FP32. Its logprob differences (max 0.32, mean TV 0.01–0.10) were the
 same size as between two restarts of the unchanged engine, which was the acceptance rule set for it. An independent
 check later saw the draft acceptance fall from 74.5 to 63.0 % in the run with sparse v2 on; that is open and is
-re-measured with fixed seeds in the next window (docs/WINDOW.md).
+re-measured with fixed seeds in the next window (docs/WINDOW.md). Production has moved on to mode 4 since then.
 
-The shared expert runs with mode 1. The response DMA experiment remains off.
+The shared expert runs with mode 1. The response DMA is on.
 
 - `TLLX_LIVE_shared_side=1|2` (live-tune file): a decode layer's shared expert (w1 / w3, swiglu, w2) runs on its own
   low-priority stream per GPU beside the routing and the routed experts, joined into the layer's stream before the first
@@ -369,7 +419,7 @@ The shared expert runs with mode 1. The response DMA experiment remains off.
 
 ## Source and deployment
 
-The production binary came from the pinned main commit above. The source files
+The production binary came from the commit above. The source files
 left in the parent image can be older. Compare the running executable's SHA256
 to the artifact before benchmarking. Keep the existing slot volume and expert
 profile. The three-slot boot moves 61 expert slots per GPU out of VRAM compared

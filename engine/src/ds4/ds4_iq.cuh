@@ -82,10 +82,14 @@ struct Args {
     int act = kActSwiglu;    // the activation (kActOai: MiniMax's)
     int tu = 0;              // the up's type when it is not the gate's (0: tg; any act): gate and up then in two passes,
                              // the gate's sums in h first - each value the same as one pass gives
+    int xq_planar = 0;       // (Wave 10B, unused after Opus R7 revert)
+    int hq_planar = 0;       // (Wave 10B, unused after Opus R7 revert)
+    const int2* xs = nullptr;   // (Wave 11B) precomputed IQ1_S sub-block sums (-14*sum, -18*sum) from q8k_quant
+    const int2* hs = nullptr;   // (Wave 11B) precomputed IQ1_S sub-block sums (-14*sum, -18*sum) for down hq
 };
 // Keep Args free of uninitialized interior/trailing padding: MAYA_DS4_GRAPHS audits kernel arguments byte-for-byte,
 // and member-wise copy/assignment (e.g. `ia = iq::Args{}`) does not overwrite padding bytes.
-static_assert(sizeof(Args) == 152, "Args must have no implicit padding bytes");
+static_assert(sizeof(Args) == 176, "Args must have no implicit padding bytes");
 /// grid (n_ff / 8, groups): h of every entry (ne_max: a group's most entries).  false: a type not covered.
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s);
 /// grid (n_embd / 8, groups): part of every entry.
@@ -164,6 +168,8 @@ bool set_down(const SetArgs& a, cudaStream_t s);
 /// apart - as FP16 rows (ldd apart), the values the tensor-core tiles multiply (their loader's, rounded to FP16 the same
 /// way), for the caller's GEMM: the tiles decode an expert's weights again for every 64 of its rows.
 bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, cudaStream_t s);
+/// f16_rows of one matrix (w1 null) or of two alike, the second's rows after the first's; TLLX_LIVE_pp_dec: in one launch
+bool f16_rows2(int type, const uint8_t* w0, const uint8_t* w1, int k, int n, uint16_t* dst, int ldd, cudaStream_t s);
 /// dst[r] = x[idx[r]] for r < n (FP16 rows of k values; x ldx apart, dst k apart)
 void gather_f16(const uint16_t* x, int ldx, const int* idx, int n, int k, uint16_t* dst, cudaStream_t s);
 /// h[r][c] = FP16 of the tiles' clamped SwiGLU of gu[r][c] (gate) and gu[r][ff + c] (up), F32 rows ld apart
@@ -186,13 +192,28 @@ void q6k_repack_tail_set(int value);
 /// (MAYA_DS4_IQ_REPACK) the kernels that read IQ1_S and IQ2_XXS experts in planes against those for the GGUF's blocks on
 /// GPU `dev` (s: its idle stream), bit for bit, on random experts
 bool planes_check(int dev, cudaStream_t s, std::string& err);
+/// (Wave 13) the kernels TLLX_LIVE_iq_lean and TLLX_LIVE_pp_dec add against those they replace on GPU `dev` (s: its idle
+/// stream), bit for bit; the switches are left as they were
+bool planes_lean_check(int dev, cudaStream_t s, std::string& err);
+bool pp_dec_check(int dev, cudaStream_t s, std::string& err);
+/// (Wave 13, TLLX_LIVE_iq_lean=0|1) the token / window experts' IQ2 types without the sign table
+void iq_lean_set(int value);
+/// (Wave 13, TLLX_LIVE_pp_dec=0|1) the prompt's experts out of planes decoded with 3 conversions per 8 values
+void pp_dec_set(int value);
 /// (TLLX_LIVE_q6r_v5, q6r::v5) the plane GEMV that switch adds against the one it replaces on GPU `dev` (s: its idle
 /// stream), bit for bit; the switch itself is left as it was
 bool q6r_v5_check(int dev, cudaStream_t s, std::string& err);
-/// (Wave 9A, TLLX_LIVE_iq_gu_pass=0|1) gate_up_planes_kernel rows passes per CTA (1: default, 2: halves 40 KiB SMEM table reloads)
+/// (Wave 9A/10, TLLX_LIVE_iq_gu_pass=0|1|2) gate_up_planes_kernel rows passes per CTA (0: 1, 1: 2, 2: 4)
 void iq_gu_pass_set(int value);
+/// (Wave 10, TLLX_LIVE_iq_dn_pass=0|1) down_planes_kernel rows passes per CTA (0: 2 = 128 rows, 1: 4 = 256 rows)
+void iq_dn_pass_set(int value);
 /// (Wave 9B, TLLX_LIVE_iq_ne2_cap=0|1) cap ds4_iq_planes at NE<=2 so 2U/3U keep kPreload=true & kRowsWarp=2
 void iq_ne2_cap_set(int value);
+/// (Wave 10B, TLLX_LIVE_iq_act_planar=0|1) store Q8_K xq/hq planar [nsb*16 lo][nsb*16 hi] for 100% sector util in planes
+void iq_act_planar_set(int value);
+int iq_act_planar_get();
+/// Whether gate_up (gu=true) or down (gu=false) for `type` & dims dispatches to ds4_iq_planes kernels.
+bool uses_planes(bool gu, int type, int n_embd, int n_ff);
 /// DS4_LIVE_TUNE: DS4_IQ_TC_RM (the prompt sets' tile rows, 1 / 2 / 4) and MAYA_IQ_MV_ROWS (the Q6_K / Q8_0 GEMVs'
 /// rows a warp, 1 / 2 / 4) between requests - 0: the start's (the environment's, else the device's default)
 void tc_rm_set(int value);

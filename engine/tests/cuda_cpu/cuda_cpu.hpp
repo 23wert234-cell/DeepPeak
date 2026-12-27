@@ -310,6 +310,16 @@ inline float h2f(uint16_t h) {
 
 // ---- synchronisation
 inline void __syncthreads() { ::cuda_cpu::sync_block(); }
+inline int __syncthreads_or(int on) {   // (its own word: read by all, then cleared, a barrier between each)
+    static thread_local int any = 0;
+    if (on) any = 1;
+    ::cuda_cpu::sync_block();
+    const int r = any;
+    ::cuda_cpu::sync_block();
+    any = 0;
+    ::cuda_cpu::sync_block();
+    return r;
+}
 inline void __syncwarp(unsigned = 0xffffffffu) { ::cuda_cpu::sync_warp(); }
 inline void __threadfence() { std::atomic_thread_fence(std::memory_order_seq_cst); }
 inline void __threadfence_system() { std::atomic_thread_fence(std::memory_order_seq_cst); }
@@ -328,6 +338,11 @@ template <class T>
 inline T __shfl_down_sync(unsigned mask, T v, unsigned d, int width = 32) {
     if (mask != 0xffffffffu) ::cuda_cpu::die("a shuffle over part of a warp");
     return ::cuda_cpu::exchange(v, [&](int l) { return (l & (width - 1)) + (int) d < width ? l + (int) d : l; });
+}
+inline unsigned __ballot_sync(unsigned mask, bool on) {
+    unsigned v = on ? 1u << (threadIdx.x & 31) : 0u;
+    for (int o = 16; o > 0; o >>= 1) v |= __shfl_xor_sync(mask, v, o);
+    return v;
 }
 template <class T>
 inline T atomicAdd(T* p, T v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
@@ -383,6 +398,10 @@ inline __half __float2half_rn(float f) { return __half(__half_raw{::cuda_cpu::f2
 inline __half __ushort_as_half(unsigned short b) { return __half(__half_raw{b}); }
 inline unsigned short __half_as_ushort(__half h) { return h.b; }
 inline __half2 __floats2half2_rn(float a, float b) { return {__float2half_rn(a), __float2half_rn(b)}; }
+inline __half2 __halves2half2(__half a, __half b) { return {a, b}; }
+inline __half2 __hmul2(__half2 a, __half2 b) {   // (a product of two halves is exact in FP32: rounded once)
+    return {__float2half_rn(__half2float(a.x) * __half2float(b.x)), __float2half_rn(__half2float(a.y) * __half2float(b.y))};
+}
 inline float2 __half22float2(__half2 h) { return {__half2float(h.x), __half2float(h.y)}; }
 
 // ---- FP8, E4M3 (cuda_fp8.h): 7 a NaN's mantissa, 448 the largest value, ties to even
@@ -431,13 +450,45 @@ inline cudaError_t cudaMalloc(T** p, size_t n) {
     *p = static_cast<T*>(std::aligned_alloc(256, (n + 255) / 256 * 256));
     return *p ? cudaSuccess : cudaErrorMemoryAllocation;
 }
-inline cudaError_t cudaFree(void* p) { return std::free(p), cudaSuccess; }
+namespace cuda_cpu { inline void null_land(); }
+inline cudaError_t cudaFree(void* p) { return ::cuda_cpu::null_land(), std::free(p), cudaSuccess; }
 inline cudaError_t cudaHostAlloc(void** p, size_t n, unsigned) { return cudaMalloc(p, n); }
 inline cudaError_t cudaFreeHost(void* p) { return cudaFree(p); }
-inline cudaError_t cudaMemcpy(void* d, const void* s, size_t n, cudaMemcpyKind) { return std::memcpy(d, s, n), cudaSuccess; }
-inline cudaError_t cudaMemcpyAsync(void* d, const void* s, size_t n, cudaMemcpyKind k, cudaStream_t = nullptr) { return cudaMemcpy(d, s, n, k); }
-inline cudaError_t cudaMemset(void* d, int v, size_t n) { return std::memset(d, v, n), cudaSuccess; }
-inline cudaError_t cudaMemsetAsync(void* d, int v, size_t n, cudaStream_t = nullptr) { return cudaMemset(d, v, n); }
+// ... but for the null stream with late_null() on: a fill, and an upload out of pageable memory, may return before they
+// are done, and a non-blocking stream (all of the engine's) does not wait for them.  Then the worst order CUDA allows:
+// they land after the next launch - or before the null stream's next readback, which does wait
+namespace cuda_cpu {
+struct NullOp {
+    void* d;
+    std::vector<char> from;
+};
+inline bool& late_null() {
+    static thread_local bool on = false;
+    return on;
+}
+inline std::vector<NullOp>& null_ops() {
+    static thread_local std::vector<NullOp> q;
+    return q;
+}
+inline void null_land() {
+    for (const NullOp& o : null_ops()) std::memcpy(o.d, o.from.data(), o.from.size());
+    null_ops().clear();
+}
+}  // namespace cuda_cpu
+inline cudaError_t cudaMemcpy(void* d, const void* s, size_t n, cudaMemcpyKind k) {
+    if (::cuda_cpu::late_null() && k == cudaMemcpyHostToDevice) {
+        const char* const c = static_cast<const char*>(s);
+        return ::cuda_cpu::null_ops().push_back({d, std::vector<char>(c, c + n)}), cudaSuccess;
+    }
+    ::cuda_cpu::null_land();
+    return std::memcpy(d, s, n), cudaSuccess;
+}
+inline cudaError_t cudaMemcpyAsync(void* d, const void* s, size_t n, cudaMemcpyKind, cudaStream_t = nullptr) { return std::memcpy(d, s, n), cudaSuccess; }
+inline cudaError_t cudaMemset(void* d, int v, size_t n) {
+    if (::cuda_cpu::late_null()) return ::cuda_cpu::null_ops().push_back({d, std::vector<char>(n, (char) v)}), cudaSuccess;
+    return std::memset(d, v, n), cudaSuccess;
+}
+inline cudaError_t cudaMemsetAsync(void* d, int v, size_t n, cudaStream_t = nullptr) { return std::memset(d, v, n), cudaSuccess; }
 inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
 inline cudaError_t cudaStreamQuery(cudaStream_t) { return cudaSuccess; }
 enum cudaStreamCaptureStatus { cudaStreamCaptureStatusNone };

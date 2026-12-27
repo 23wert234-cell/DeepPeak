@@ -152,6 +152,12 @@ class ChatTemplate:
             history, session = static_first(history)
         schemas = [t if "function" in t else {"type": "function", "function": t}
                    for t in tools or []]
+        # Keep defer_loading tools out of the leading system turns so loading tools via
+        # ToolSearch / tool_reference does not perturb the shared prefix cache; the encoder declares
+        # each in a system turn of its own right after the result that loaded it (declare_loaded_tools).
+        from serve.ds41_encoding import _is_deferred_tool
+        deferred = [s for s in schemas if _is_deferred_tool(s)]
+        schemas = [s for s in schemas if not _is_deferred_tool(s)]
         if schemas:
             if not history or history[0].get("role") != "system":
                 history.insert(0, {"role": "system", "content": ""})
@@ -168,11 +174,14 @@ class ChatTemplate:
         effort = kwargs.get("reasoning_effort")
         options = deepseek_effort_kwargs(None if effort == AUTO else effort)
         thinking = kwargs.get("enable_thinking") is not False and options.get("enable_thinking") is not False
-        return dict(messages=history, thinking_mode="thinking" if thinking else "chat",
-                    reasoning_effort=options.get("reasoning_effort"),
-                    drop_thinking=not deepseek_keep_thinking(),
-                    effort_after_system=deepseek_effort_after_system(),
-                    effort_message=next(i for i, m in enumerate(history) if m.get("_session")) if session else None)
+        inputs = dict(messages=history, thinking_mode="thinking" if thinking else "chat",
+                      reasoning_effort=options.get("reasoning_effort"),
+                      drop_thinking=not deepseek_keep_thinking(),
+                      effort_after_system=deepseek_effort_after_system(),
+                      effort_message=next(i for i, m in enumerate(history) if m.get("_session")) if session else None)
+        if deferred:
+            inputs["deferred_tools"] = deferred
+        return inputs
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
@@ -602,6 +611,8 @@ def deepseek_only_text(messages: list[dict]) -> bool:
                 return False
             if item.get("type") == "text" and isinstance(item.get("text"), str):
                 continue
+            if item.get("type") == "tool_reference" and isinstance(item.get("tool_name") or item.get("name"), str):
+                continue
             if item.get("type") != "tool_result" or not plain(item.get("content")):
                 return False
         return True
@@ -859,6 +870,15 @@ def stable_tool_order(tools: list[dict] | None) -> list[dict] | None:
     return sorted(tools, key=lambda t: pos[t["name"]])
 
 
+def _stable_tools_with_deferred(tools: list[dict] | None) -> list[dict] | None:
+    """Stabilize eager tool ordering independently of dynamically appended defer_loading tools."""
+    if not tools or not any(isinstance(t, dict) and t.get("defer_loading") for t in tools):
+        return stable_tool_order(tools)
+    eager = stable_tool_order([t for t in tools if not (isinstance(t, dict) and t.get("defer_loading"))]) or []
+    deferred = [t for t in tools if isinstance(t, dict) and t.get("defer_loading")]
+    return eager + deferred
+
+
 def _json_format_note(req: dict, messages: list[dict]) -> list[dict]:
     """response_format json_object / json_schema: the model is told to answer in JSON, with the schema when there is
     one (OpenAI's json_schema.schema, or llama.cpp's response_format.schema), as the Responses API tells it.  The
@@ -958,7 +978,7 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
         # same stabilization as the legacy branch - the encoder renders tools at the prompt's head,
         # so a client's registration-order swap would otherwise break the engine's prompt-prefix reuse.
         # tools_from_openai_format already returns flat dicts keyed by the namespace-qualified name.
-        tools = stable_tool_order(tools_from_openai_format(declared)) if declared else None
+        tools = _stable_tools_with_deferred(tools_from_openai_format(declared)) if declared else None
         if req.get("tool_choice") == "none":
             tools = None
             for message in messages:
@@ -1087,9 +1107,15 @@ def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = Fal
             if calls:
                 out["tool_calls"] = calls
             messages.append(out)
-    tools = [{"name": t["name"], "description": t.get("description", ""),
-              "parameters": t.get("input_schema", {})} for t in req.get("tools") or []] or None
-    tools = stable_tool_order(tools)   # DeepSeek renders tools at the prompt's head too
+    tools = [
+        ({"name": t["name"], "description": t.get("description", ""),
+          "parameters": t.get("input_schema", {}), "defer_loading": True}
+         if t.get("defer_loading") else
+         {"name": t["name"], "description": t.get("description", ""),
+          "parameters": t.get("input_schema", {})})
+        for t in req.get("tools") or []
+    ] or None
+    tools = _stable_tools_with_deferred(tools)   # DeepSeek renders tools at the prompt's head too
     if isinstance(req.get("tool_choice"), dict) and req["tool_choice"].get("type") == "none":
         tools = None
     kwargs = {}

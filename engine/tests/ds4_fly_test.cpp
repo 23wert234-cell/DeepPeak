@@ -1,11 +1,13 @@
 // tests/ds4_fly_test.cpp - src/ds4/ds4_fly.hpp: FLy's deferral rule (fly_extend), its guard (fly_guard_host) and its
 // settings (fly_parse): w = 0 / 1 / 2, the window's tail, the guard's rank / min_p / temperature / disabled forms, chained
-// deferrals, and 20,000 random windows against a plain reference.  No GPU.
+// deferrals, the structure tokens it leaves alone (FlyTokens), and 20,000 random windows against a plain reference.  No GPU.
 //
 //   c++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc/ds4 tests/ds4_fly_test.cpp -o ds4_fly_test && ./ds4_fly_test
 #include "ds4_fly.hpp"
 #include <cstdio>
+#include <iterator>
 #include <random>
+#include <string>
 #include <vector>
 using namespace maya::ds4;
 static int fails = 0;
@@ -109,6 +111,61 @@ int main() {
         FlyCfg dflt = fly_parse(nullptr, nullptr, nullptr);
         CHECK(dflt.window == 0 && dflt.topk == 8 && dflt.min_p > 0.019f && dflt.min_p < 0.021f);
         CHECK(fly_parse("7", nullptr, nullptr).window == 2 && fly_parse("-3", nullptr, nullptr).window == 0);
+    }
+    { // structure tokens: FLy as the engine composes it (fly_apply), on a small vocabulary of the pack's form
+        enum { BOS, EOS, THINK, END_THINK, DSML, USER, LT, LT_SLASH, GT_NL, INVOKE, NAME, EQ_Q, TOOL, SEARCH, MCP, Q_GT_NL,
+               WORD, OTHER, THE, NL, CALLS, SP_LT, V };
+        const std::string vocab =
+            "{\"<｜begin▁of▁sentence｜>\": 0, \"<｜end▁of▁sentence｜>\": 1, \"<think>\": 2, \"</think>\": 3, \"｜DSML｜\": 4, "
+            "\"<｜User｜>\": 5, \"<\": 6, \"</\": 7, \">Ċ\": 8, \"Ġinvoke\": 9, \"Ġname\": 10, \"=\\\"\": 11, \"Tool\": 12, "
+            "\"Search\": 13, \"mcp\": 14, \"\\\">\\u010a\": 15, \"Ġword\": 16, \"Ġother\": 17, \"Ġthe\": 18, \"Ċ\": 19, "
+            "\"Ġcalls\": 20, \"Ġ<\": 21, \"beyond\": 22}";
+        FlyTokens k;
+        CHECK(!k.known() && k.keep(WORD, OTHER, {THE}, 1));                 // no vocabulary: the exact rule
+        CHECK(k.parse(vocab, V, EOS) && k.known() && k.dsml() == DSML);
+        const std::vector<int32_t> text{BOS, USER, THE, THINK, THE, WORD};
+        const std::vector<int32_t> open{BOS, USER, THE, THINK, END_THINK, LT, DSML, CALLS, GT_NL, LT, DSML, INVOKE, NAME, EQ_Q};
+        uint64_t df = 0;
+        int asked = 0;
+        // one window after `before`: row 0's pick against draft d, the follower matching
+        const auto kept = [&](std::vector<int32_t> h, int pick, int d, bool protect = true) {
+            const int64_t at = (int64_t) h.size();
+            const int drafts[] = {d, THE}, picks[] = {pick, THE, WORD};
+            h.push_back(d), h.push_back(THE);                               // (the history holds the window's drafts)
+            return fly_extend(0, 2, picks, drafts, w1, [&](int row, int tok) {
+                if (protect && k.keep(picks[row], tok, h, at + row)) return false;
+                ++asked;                                                    // (the logits' guard, a GPU copy or launch)
+                return true;
+            }, &df);
+        };
+        CHECK(kept(text, WORD, OTHER) == 2 && df == 1 && asked == 1);       // plain text still gains
+        for (int c : {(int) EOS, (int) THINK, (int) END_THINK, (int) DSML, (int) USER, (int) LT, (int) LT_SLASH, (int) SP_LT}) {
+            CHECK(kept(text, c, WORD) == 0);                                // the target's own is never overwritten ...
+            CHECK(kept(text, WORD, c) == 0);                                // ... nor the draft's taken instead of a word
+            CHECK(kept(text, c, WORD, false) == 2 && kept(text, WORD, c, false) == 2);   // (what FLy did without it)
+        }
+        asked = 0;
+        CHECK(kept(open, TOOL, MCP) == 0 && kept(open, MCP, TOOL) == 0);    // invoke name="ToolSearch" / "mcp__..."
+        std::vector<int32_t> h = open;
+        h.push_back(TOOL);
+        CHECK(kept(h, SEARCH, WORD) == 0 && kept(h, SEARCH, Q_GT_NL) == 0);  // ... the name's later pieces and its end
+        CHECK(kept({THE, LT, DSML}, INVOKE, CALLS) == 0 && kept({THE, LT_SLASH, DSML}, CALLS, INVOKE) == 0);
+        CHECK(asked == 0);                                                  // decided on the host, before any GPU work
+        h.push_back(SEARCH), h.push_back(Q_GT_NL);
+        CHECK(kept(h, WORD, OTHER) == 2);                                   // the tag closed: the text after it is text
+        // the tag opened by this very window: a row past its kept drafts
+        {
+            const int drafts[] = {LT, DSML, INVOKE, NAME, EQ_Q, MCP, THE}, picks[] = {LT, DSML, INVOKE, NAME, EQ_Q, TOOL, THE, WORD};
+            std::vector<int32_t> w = text;
+            const int64_t at = (int64_t) w.size();
+            w.insert(w.end(), std::begin(drafts), std::end(drafts));
+            CHECK(fly_extend(5, 7, picks, drafts, w1, [&](int r, int t) { return !k.keep(picks[r], t, w, at + r); }) == 5);
+        }
+        CHECK(k.keep(WORD, OTHER, text, (int64_t) text.size() + 1) && k.keep(WORD, OTHER, text, -1));   // no history: exact
+        CHECK(k.keep(V + 3, WORD, text, 2) && k.keep(WORD, -1, text, 2));    // an id outside the vocabulary: exact
+        for (size_t cut = 0; cut < vocab.size(); ++cut) CHECK(!k.parse(std::string_view(vocab).substr(0, cut), V, EOS) && !k.known());
+        CHECK(!k.load("/nonexistent/vocab.json", V, EOS) && !k.known());
+        CHECK(!k.parse("{\"a\": 0}", V, EOS));
     }
     { // fuzz against a plain reference; invariants: m0 <= m <= n, window 0 = exact, deferred accounting
         std::mt19937 rng(12345);

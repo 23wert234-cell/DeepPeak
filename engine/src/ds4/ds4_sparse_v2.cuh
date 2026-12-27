@@ -226,9 +226,13 @@ __device__ __forceinline__ void v2_attention(const float* __restrict__ q, const 
     const int lo = 4 * lane + 4 * (lane >> 3);   // v2_pad(4 lane); + 144 k for k = 0 .. 3
     float4 qv[4][4];
 #pragma unroll
-    for (int h = 0; h < 4; ++h)
+    for (int h = 0; h < 4; ++h) {
+        const bool ok = h0 + h < heads;
 #pragma unroll
-        for (int k = 0; k < 4; ++k) qv[h][k] = *(const float4*) (q + ((size_t) t * heads + h0 + h) * 512 + 4 * lane + 128 * k);
+        for (int k = 0; k < 4; ++k)
+            qv[h][k] = ok ? *(const float4*) (q + ((size_t) t * heads + h0 + h) * 512 + 4 * lane + 128 * k)
+                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
     const auto wbase = v2_window(win, t, w0);
     const int* sl = sel + (size_t) t * sel_stride;
     const int sr = threadIdx.x >> 4, sp = threadIdx.x & 15;   // the staging: a thread's row of the tile, its part
@@ -370,25 +374,45 @@ __global__ void __launch_bounds__(kThreads, 4) sparse_v2_combine_kernel(const fl
                                                                         float* __restrict__ out, Finish fin) {
     pdl_wait();
     pdl_trigger();
-    const int h = blockIdx.x, t = blockIdx.y, g = h / kV2Heads, hh = h % kV2Heads, gN = heads / kV2Heads;
+    const int h = blockIdx.x, t = blockIdx.y, g = h / kV2Heads, hh = h % kV2Heads, gN = (heads + kV2Heads - 1) / kV2Heads;
     int n_win, n_sel, w0;
     v2_rows(ar, t, n_win, n_sel, w0);
     const int total = n_win + n_sel, chunk = v2_chunk(total, S);
     const int nu = total > 0 ? (total + chunk - 1) / chunk : 0;
     const float* base = part + (size_t) (t * gN + g) * S * kV2Slot;
-    float m_all = -1e30f;
-    for (int s = 0; s < nu; ++s) m_all = fmaxf(m_all, base[(size_t) s * kV2Slot + kV2Heads * 512 + hh]);
-    const int c = threadIdx.x * 2;
-    float den = 0.0f, o0 = 0.0f, o1 = 0.0f;
+    // (Wave 11A) Compute m_all, expf(m_s - m_all) and den once per block in SMEM instead of 256x redundantly (bit-exact).
+    __shared__ float s_m[kV2MaxSplits], s_l[kV2MaxSplits], s_e[kV2MaxSplits];
+    __shared__ float s_m_all, s_den;
+    const int tid = (int) threadIdx.x;
+    if (tid < nu) {
+        const float* ps = base + (size_t) tid * kV2Slot;
+        s_m[tid] = ps[kV2Heads * 512 + hh];
+        s_l[tid] = ps[kV2Heads * 512 + kV2Heads + hh];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float m_all = -1e30f;
+        for (int s = 0; s < nu; ++s) m_all = fmaxf(m_all, s_m[s]);
+        s_m_all = m_all;
+    }
+    __syncthreads();
+    if (tid < nu) s_e[tid] = expf(s_m[tid] - s_m_all);
+    __syncthreads();
+    if (tid == 0) {
+        float den = 0.0f;
+        for (int s = 0; s < nu; ++s) den = fmaf(s_l[s], s_e[s], den);
+        s_den = den + expf(sink[h] - s_m_all);
+    }
+    __syncthreads();
+    const int c = tid * 2;
+    float o0 = 0.0f, o1 = 0.0f;
     for (int s = 0; s < nu; ++s) {
-        const float* ps = base + (size_t) s * kV2Slot;
-        const float e = expf(ps[kV2Heads * 512 + hh] - m_all);
-        den = fmaf(ps[kV2Heads * 512 + kV2Heads + hh], e, den);
-        const float2 v = *(const float2*) (ps + hh * 512 + c);
+        const float e = s_e[s];
+        const float2 v = *(const float2*) (base + (size_t) s * kV2Slot + hh * 512 + c);
         o0 = fmaf(v.x, e, o0);
         o1 = fmaf(v.y, e, o1);
     }
-    den += expf(sink[h] - m_all);
+    const float den = s_den;
     float* ov = out + ((size_t) t * heads + h) * 512;
     ov[c] = o0 / den;
     ov[c + 1] = o1 / den;
@@ -406,7 +430,7 @@ __global__ void __launch_bounds__(kThreads, 4) sparse_v2_combine_kernel(const fl
 // depend on how many queries share its window (T follows the drafts, and the drafts follow timing: with the adaptive
 // count the same prompt gave other logits from run to run, window 5 of 19 Dec 2026)
 static inline int v2_splits(int T, int heads, size_t floats, int blocks, int fixed = 0) {
-    const int gT = (heads / kV2Heads) * T;
+    const int gT = ((heads + kV2Heads - 1) / kV2Heads) * T;
     if (gT <= 0) return 0;
     int S = fixed > 0 ? fixed : (blocks + gT - 1) / gT;
     S = S < 1 ? 1 : S > kV2MaxSplits ? kV2MaxSplits : S;
@@ -552,10 +576,13 @@ __device__ __forceinline__ void v2_attention_256(const float* __restrict__ q, co
     const int lo = 4 * lane + 4 * (lane >> 3);
     float4 qv[2][4];
 #pragma unroll
-    for (int h = 0; h < 2; ++h)
+    for (int h = 0; h < 2; ++h) {
+        const bool ok = h0 + h < heads;
 #pragma unroll
         for (int k = 0; k < 4; ++k)
-            qv[h][k] = *(const float4*) (q + ((size_t) t * heads + h0 + h) * 512 + 4 * lane + 128 * k);
+            qv[h][k] = ok ? *(const float4*) (q + ((size_t) t * heads + h0 + h) * 512 + 4 * lane + 128 * k)
+                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
     const auto wbase = v2_window(win, t, w0);
     const int* sl = sel + (size_t) t * sel_stride;
     const int sr = threadIdx.x >> 5, sp = threadIdx.x & 31;
@@ -732,7 +759,6 @@ __device__ __forceinline__ void v7_splitk_attention(const float* __restrict__ q,
     __half* Pl = (__half*) (sk_smem + kV7SkOffPl);
 
     __shared__ float qf[16], M_s[16], L_s[16], resc_s[16];
-    __shared__ int any_resc_s;
 
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int hb = g * kV2Heads;
@@ -740,22 +766,34 @@ __device__ __forceinline__ void v7_splitk_attention(const float* __restrict__ q,
     // 0. Load & hi+lo split Q (8 warps x 2 heads = 16 heads)
     for (int hj = 0; hj < 2; ++hj) {
         const int hh = warp * 2 + hj;
-        const float* qr = q + ((size_t) t * heads + hb + hh) * 512;
-        float a = 0.0f;
-        for (int c = lane; c < 512; c += 32) a = fmaxf(a, fabsf(qr[c]));
-        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-        const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
-        const float up = ldexpf(1.0f, 12 - e);
-        for (int c = lane; c < 512; c += 32) {
-            const float v = qr[c] * up;
-            const __half hi = __float2half_rn(v);
-            Qh[hh * kV7SkLdQ + c] = hi;
-            Ql[hh * kV7SkLdQ + c] = __float2half_rn(v - __half2float(hi));
-        }
-        if (lane == 0) {
-            qf[hh] = scale / (up * kV7SkRowScale);
-            M_s[hh] = -1e30f;
-            L_s[hh] = 0.0f;
+        if (hb + hh < heads) {
+            const float* qr = q + ((size_t) t * heads + hb + hh) * 512;
+            float a = 0.0f;
+            for (int c = lane; c < 512; c += 32) a = fmaxf(a, fabsf(qr[c]));
+            for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+            const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
+            const float up = ldexpf(1.0f, 12 - e);
+            for (int c = lane; c < 512; c += 32) {
+                const float v = qr[c] * up;
+                const __half hi = __float2half_rn(v);
+                Qh[hh * kV7SkLdQ + c] = hi;
+                Ql[hh * kV7SkLdQ + c] = __float2half_rn(v - __half2float(hi));
+            }
+            if (lane == 0) {
+                qf[hh] = scale / (up * kV7SkRowScale);
+                M_s[hh] = -1e30f;
+                L_s[hh] = 0.0f;
+            }
+        } else {
+            for (int c = lane; c < 512; c += 32) {
+                Qh[hh * kV7SkLdQ + c] = __float2half_rn(0.0f);
+                Ql[hh * kV7SkLdQ + c] = __float2half_rn(0.0f);
+            }
+            if (lane == 0) {
+                qf[hh] = 0.0f;
+                M_s[hh] = -1e30f;
+                L_s[hh] = 0.0f;
+            }
         }
     }
 
@@ -868,10 +906,10 @@ __device__ __forceinline__ void v7_splitk_attention(const float* __restrict__ q,
 
         for (int i = tid; i < 16 * kV7SkLdS; i += kV7SkThreads)
             S_mat[i] = S_tmp[i] + S_tmp[512 + i] + S_tmp[1024 + i] + S_tmp[1536 + i];
-        if (tid == 0) any_resc_s = 0;
         __syncthreads();
 
         // 3. Phase 2: Online FP32 softmax + hi/lo split P (8 warps x 2 heads, 32 lanes = 32 rows)
+        int resc = 0;   // (a head of this lane's raised its maximum past a tile already summed)
         for (int hj = 0; hj < 2; ++hj) {
             const int hh = warp * 2 + hj;
             const float sv = lane < nr ? S_mat[hh * kV7SkLdS + lane] * qf[hh] : -INFINITY;
@@ -891,13 +929,13 @@ __device__ __forceinline__ void v7_splitk_attention(const float* __restrict__ q,
                 resc_s[hh] = c;
                 L_s[hh] = L_s[hh] * c + psum;
                 M_s[hh] = m_new;
-                if (r0 > rb && c != 1.0f) any_resc_s = 1;
+                if (r0 > rb && c != 1.0f) resc = 1;
             }
         }
-        __syncthreads();
+        const int any_resc = __syncthreads_or(resc);
 
         // 4. Phase 3: Rescale O (only on tiles that raise max) + O += P * V on Volta Tensor Cores
-        if (any_resc_s != 0) {
+        if (any_resc != 0) {
             float* ts = S_tmp + warp * 256;
 #pragma unroll
             for (int f = 0; f < 4; ++f) {
@@ -943,7 +981,7 @@ __device__ __forceinline__ void v7_splitk_attention(const float* __restrict__ q,
         __syncwarp();
     }
     if (tid < 16) {
-        po[kV2Heads * 512 + tid] = M_s[tid] * 0.6931471805599453f;
+        po[kV2Heads * 512 + tid] = M_s[tid];
         po[kV2Heads * 512 + kV2Heads + tid] = L_s[tid];
     }
 #else
@@ -1022,7 +1060,6 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
 
     __shared__ float qf[16], M_s[16], L_s[16], resc_s[16];
     __shared__ __half2 e2m1_pair[256];
-    __shared__ int any_resc_s;
 
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int hb = g * kV2Heads;
@@ -1038,18 +1075,27 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
     // 0. Load & per-head power-of-2 scale Q into FP16 Qh (8 warps x 2 heads)
     for (int hj = 0; hj < 2; ++hj) {
         const int hh = warp * 2 + hj;
-        const float* qr = q + ((size_t) t * heads + hb + hh) * 512;
-        float a = 0.0f;
-        for (int c = lane; c < 512; c += 32) a = fmaxf(a, fabsf(qr[c]));
-        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-        const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
-        const int ex = max(-126, min(127, 12 - e));
-        const float up = __uint_as_float((uint32_t) (ex + 127) << 23);
-        for (int c = lane; c < 512; c += 32) Qh[hh * kV7Fp16LdQ + c] = __float2half_rn(qr[c] * up);
-        if (lane == 0) {
-            qf[hh] = scale / (up * kV7SkRowScale);
-            M_s[hh] = -1e30f;
-            L_s[hh] = 0.0f;
+        if (hb + hh < heads) {
+            const float* qr = q + ((size_t) t * heads + hb + hh) * 512;
+            float a = 0.0f;
+            for (int c = lane; c < 512; c += 32) a = fmaxf(a, fabsf(qr[c]));
+            for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+            const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
+            const int ex = max(-126, min(127, 12 - e));
+            const float up = __uint_as_float((uint32_t) (ex + 127) << 23);
+            for (int c = lane; c < 512; c += 32) Qh[hh * kV7Fp16LdQ + c] = __float2half_rn(qr[c] * up);
+            if (lane == 0) {
+                qf[hh] = (scale / (up * kV7SkRowScale)) * 1.4426950408889634f;
+                M_s[hh] = -1e30f;
+                L_s[hh] = 0.0f;
+            }
+        } else {
+            for (int c = lane; c < 512; c += 32) Qh[hh * kV7Fp16LdQ + c] = __float2half_rn(0.0f);
+            if (lane == 0) {
+                qf[hh] = 0.0f;
+                M_s[hh] = -1e30f;
+                L_s[hh] = 0.0f;
+            }
         }
     }
 
@@ -1166,10 +1212,10 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
             }
             wm::store_matrix_sync(S_tmp + warp * 256, acc, 16, wm::mem_row_major);
         }
-        if (tid == 0) any_resc_s = 0;
         __syncthreads();
 
         // 3. Phase 2: Reduce 8 k-slices + Online FP32 softmax -> FP16 Ph in ONE barrier (saves 1 CTA barrier/16 KV rows!)
+        int resc = 0;   // (this lane's head raised its maximum past a tile already summed)
         {
             const float s_val = (S_tmp[tid] + S_tmp[256 + tid]) + (S_tmp[512 + tid] + S_tmp[768 + tid]) +
                                 (S_tmp[1024 + tid] + S_tmp[1280 + tid]) + (S_tmp[1536 + tid] + S_tmp[1792 + tid]);
@@ -1188,13 +1234,13 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
                 resc_s[hh] = c;
                 L_s[hh] = L_s[hh] * c + psum;
                 M_s[hh] = m_new;
-                if (r0 > rb && c != 1.0f) any_resc_s = 1;
+                if (r0 > rb && c != 1.0f) resc = 1;
             }
         }
-        __syncthreads();
+        const int any_resc = __syncthreads_or(resc);
 
         // 4. Phase 3: Direct in-register O rescaling (ZERO SMEM round-trips!) + O += P * V (single-pass FP16 WMMA)
-        if (any_resc_s != 0) {
+        if (any_resc != 0) {
             float rc[8];
 #pragma unroll
             for (int k = 0; k < 8; ++k) rc[k] = resc_s[my_row[k]];
@@ -1332,7 +1378,6 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
 
     __shared__ float qf[16], M_s[16], L_s[16], resc_s[16];
     __shared__ __half2 e2m1_pair[256];
-    __shared__ int any_resc_s;
 
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int hb = g * kV2Heads;
@@ -1346,17 +1391,26 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
     // 0. Load & per-head power-of-2 scale Q into FP16 Qh
     for (int hj = 0; hj < 2; ++hj) {
         const int hh = warp * 2 + hj;
-        const float* qr = q + ((size_t) t * heads + hb + hh) * 512;
-        float a = 0.0f;
-        for (int c = lane; c < 512; c += 32) a = fmaxf(a, fabsf(qr[c]));
-        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-        const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
-        const float up = ldexpf(1.0f, 12 - e);
-        for (int c = lane; c < 512; c += 32) Qh[hh * kV7Fp16LdQ + c] = __float2half_rn(qr[c] * up);
-        if (lane == 0) {
-            qf[hh] = (scale / (up * kV7SkRowScale)) * 1.4426950408889634f;
-            M_s[hh] = -1e30f;
-            L_s[hh] = 0.0f;
+        if (hb + hh < heads) {
+            const float* qr = q + ((size_t) t * heads + hb + hh) * 512;
+            float a = 0.0f;
+            for (int c = lane; c < 512; c += 32) a = fmaxf(a, fabsf(qr[c]));
+            for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+            const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
+            const float up = ldexpf(1.0f, 12 - e);
+            for (int c = lane; c < 512; c += 32) Qh[hh * kV7Fp16LdQ + c] = __float2half_rn(qr[c] * up);
+            if (lane == 0) {
+                qf[hh] = (scale / (up * kV7SkRowScale)) * 1.4426950408889634f;
+                M_s[hh] = -1e30f;
+                L_s[hh] = 0.0f;
+            }
+        } else {
+            for (int c = lane; c < 512; c += 32) Qh[hh * kV7Fp16LdQ + c] = __float2half_rn(0.0f);
+            if (lane == 0) {
+                qf[hh] = 0.0f;
+                M_s[hh] = -1e30f;
+                L_s[hh] = 0.0f;
+            }
         }
     }
 
@@ -1404,7 +1458,7 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
             } else if (cur.kind == 3) {   // FP8 ring row: direct bit-shift E4M3 -> __half2 + __hmul2
                 const uint4 cs[2] = {cur.c0, cur.c1};
 #if !defined(DS4_CUDA_CPU)
-                if (cur.sc >= 113u && cur.sc <= 142u) {
+                if (cur.sc >= 113u && cur.sc <= 138u) {
                     const __half2 kh = __half2half2(__float2half_rn(ue8m0_val((uint8_t) cur.sc) * (256.0f * kV7SkRowScale)));
 #pragma unroll
                     for (int g2 = 0; g2 < 2; ++g2) {
@@ -1493,7 +1547,8 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
 
         // Issue next tile's global HBM2 loads now so their latency overlaps Q*K^T WMMA + Softmax + P*V WMMA!
         V8Raw<kRing> nxt;
-        if (r0 + kV7Fp16Br < re) v8_fetch(nxt, r0 + kV7Fp16Br + rr, re, n_win, wbase, ckv, sl, crow, rp);
+        const bool more = r0 + kV7Fp16Br < re;   // (the last tile fetches none: nxt holds nothing then, and is not read)
+        if (more) v8_fetch(nxt, r0 + kV7Fp16Br + rr, re, n_win, wbase, ckv, sl, crow, rp);
 
         // 2. Phase 1: S = Q * K^T (4 WMMAs/warp)
         {
@@ -1510,10 +1565,10 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
             }
             wm::store_matrix_sync(S_tmp + warp * 256, acc, 16, wm::mem_row_major);
         }
-        if (tid == 0) any_resc_s = 0;
         __syncthreads();
 
         // 3. Phase 2: Reduce 8 k-slices + Online FP32 softmax -> FP16 Ph
+        int resc = 0;   // (this lane's head raised its maximum past a tile already summed)
         {
             const float s_val = (S_tmp[tid] + S_tmp[256 + tid]) + (S_tmp[512 + tid] + S_tmp[768 + tid]) +
                                 (S_tmp[1024 + tid] + S_tmp[1280 + tid]) + (S_tmp[1536 + tid] + S_tmp[1792 + tid]);
@@ -1532,13 +1587,13 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
                 resc_s[hh] = c;
                 L_s[hh] = L_s[hh] * c + psum;
                 M_s[hh] = m_new;
-                if (r0 > rb && c != 1.0f) any_resc_s = 1;
+                if (r0 > rb && c != 1.0f) resc = 1;
             }
         }
-        __syncthreads();
+        const int any_resc = __syncthreads_or(resc);
 
         // 4. Phase 3: Direct in-register O rescaling + O += P * V
-        if (any_resc_s != 0) {
+        if (any_resc != 0) {
             float rc[8];
 #pragma unroll
             for (int k = 0; k < 8; ++k) rc[k] = resc_s[my_row[k]];
@@ -1559,7 +1614,7 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
             }
         }
         __syncthreads();
-        cur = nxt;
+        if (more) cur = nxt;
     }
 
     // 5. Epilogue

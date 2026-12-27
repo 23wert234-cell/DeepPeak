@@ -503,10 +503,11 @@ __device__ __forceinline__ int q8k_nearest(float fval) {   // ggml's nearest_int
     memcpy(&i, &val, 4);
     return (i & 0x007fffff) - 0x00400000;
 }
-template <bool Compact, int ActiveK = 8>
+template <bool Compact, int ActiveK = 8, bool Planar = false>
 __global__ void __launch_bounds__(256) q8k_quant_kernel(const float* __restrict__ x, size_t ldx, int k,
                                                         int8_t* __restrict__ q, float* __restrict__ d,
-                                                        const unsigned long long* __restrict__ plan_ptr = nullptr) {
+                                                        const unsigned long long* __restrict__ plan_ptr = nullptr,
+                                                        int2* __restrict__ sums = nullptr) {
     pdl_wait();
     pdl_trigger();
     if constexpr (!Compact && ActiveK < 8) {
@@ -546,12 +547,28 @@ __global__ void __launch_bounds__(256) q8k_quant_kernel(const float* __restrict_
     __syncthreads();
     const float amax = s_am[0];
     const int8_t qv = amax > 0.0f ? (int8_t) min(127, q8k_nearest(__fmul_rn(s_iscale, v))) : 0;
-    q[(size_t) r * k + at] = qv;
+    if constexpr (Planar) {
+        // (Wave 10B, TLLX_LIVE_iq_act_planar=1) per-row planar layout: [nsb * 16 lo bytes][nsb * 16 hi bytes]
+        // gives 100% 32-byte sector utilization in gate_up_planes_kernel and down_planes_kernel (100% bit-exact).
+        const size_t sb = at >> 5, off = at & 31;
+        const size_t dst = off < 16 ? (sb * 16 + off) : ((size_t) (k >> 1) + sb * 16 + (off - 16));
+        q[(size_t) r * k + dst] = qv;
+    } else {
+        q[(size_t) r * k + at] = qv;
+    }
     if (lane == 0) d[(size_t) r * (k / 32) + at / 32] = s_dv;
+    if (sums != nullptr) {
+        // (Wave 11B) Precompute exact IQ1_S sub-block sums (-14*sum, -18*sum) once per warp instead of 32-128x/block.
+        int sv = (int) qv;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sv += __shfl_xor_sync(0xffffffffu, sv, o);
+        if (lane == 0) sums[(size_t) r * (k / 32) + at / 32] = make_int2(-14 * sv, -18 * sv);
+    }
 }
-void q8k_quant(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaStream_t s) {
+void q8k_quant(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaStream_t s,
+               int2* sums = nullptr) {
     pdl_launch(q8k_quant_kernel<false>, dim3((unsigned) (k / 256), (unsigned) rows), 256, 0, s, x, ldx, k, q, d,
-               (const unsigned long long*) nullptr);
+               (const unsigned long long*) nullptr, sums);
 }
 // the low-bit experts' activations: Q8_K's rounding (the CPU lane's; DS4_IQ_Q8K=0: q8_1's, per 32)
 bool iq_q8k() {
@@ -576,8 +593,9 @@ bool lane_parity_on() {
     return (m >= 0 ? m != 0 : env) && iq_q8k();
 #endif
 }
-void iq_act_quant(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaStream_t s) {
-    if (iq_q8k() && k % 256 == 0) q8k_quant(x, ldx, rows, k, q, d, s);
+void iq_act_quant(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaStream_t s,
+                  int2* sums = nullptr) {
+    if (iq_q8k() && k % 256 == 0) q8k_quant(x, ldx, rows, k, q, d, s, sums);
     else q8_quant(x, ldx, rows, k, q, d, s);
 }
 
@@ -1243,9 +1261,16 @@ __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
                : (pm >> i) & 1  ? a.cpu_picks[(size_t) e * a.cpu_pick_stride + r]
                                 : 0.0f;
     }
+    float cp_val = 0.0f;
+    const float* cp_ptr = nullptr;
+    if (s_cf == 2) {
+        cp_val = __half2float(reinterpret_cast<const __half*>(a.cpu_part + (size_t) t * a.cpu_stride)[r]);
+        cp_ptr = &cp_val;
+    } else if (s_cf) {
+        cp_ptr = a.cpu_part + (size_t) t * a.cpu_stride + r;
+    }
     a.out[(size_t) t * a.out_stride + r] =
-        combine(a.plan_w + t * 8, p, a.k,
-                s_cf ? a.cpu_part + (size_t) t * a.cpu_stride + r : nullptr,
+        combine(a.plan_w + t * 8, p, a.k, cp_ptr,
                 a.sh_out != nullptr ? a.sh_out[(size_t) t * a.n_embd + r] : 0.0f);
 }
 
@@ -1281,7 +1306,16 @@ __global__ void __launch_bounds__(128) mx_combine_vec_kernel(const CombArgs a) {
         m2 = __fmaf_rn(wi, pv.z, m2);
         m3 = __fmaf_rn(wi, pv.w, m3);
     }
-    if (s_cf) {
+    if (s_cf == 2) {
+        // (Wave 10, TLLX_LIVE_combine_fp16=1) half-precision CPU->GPU1 wire: 8-byte uint2 instead of 16-byte float4
+        const uint2 hv = ((const uint2*) (a.cpu_part + (size_t) t * a.cpu_stride))[q];
+        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&hv.x));
+        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&hv.y));
+        m0 = __fadd_rn(m0, lo.x);
+        m1 = __fadd_rn(m1, lo.y);
+        m2 = __fadd_rn(m2, hi.x);
+        m3 = __fadd_rn(m3, hi.y);
+    } else if (s_cf) {
         const float4 cv = ((const float4*) (a.cpu_part + (size_t) t * a.cpu_stride))[q];
         m0 = __fadd_rn(m0, cv.x);
         m1 = __fadd_rn(m1, cv.y);
@@ -1294,21 +1328,31 @@ __global__ void __launch_bounds__(128) mx_combine_vec_kernel(const CombArgs a) {
         make_float4(__fadd_rn(m0, sv.x), __fadd_rn(m1, sv.y), __fadd_rn(m2, sv.z), __fadd_rn(m3, sv.w));
 }
 
-// late (or null): takes v when the wait has to start, so the host learns that its answer came after it was needed
-__global__ void mx_wait_kernel(const unsigned* p, unsigned v, unsigned* late) {
+// late (or null): takes v when the wait has to start, so the host learns that its answer came after it was needed.
+// Wave 10B: also mirrors h_flag[0..n_flag-1] (<= 64 B) into VRAM d_flag in one PCIe read so mx_combine* blocks avoid
+// reading cpu_flag[t] over PCIe dozens of times per token.
+__global__ void mx_wait_kernel(const unsigned* p, unsigned v, unsigned* late,
+                               const int* h_flag, int* d_flag, int n_flag) {
     pdl_wait();
-    if (threadIdx.x != 0) return;
-    if (late != nullptr && *(volatile const unsigned*) p != v) {
-        *(volatile unsigned*) late = v;
+    const int tid = (int) threadIdx.x;
+    if (tid == 0) {
+        if (late != nullptr && *(volatile const unsigned*) p != v) {
+            *(volatile unsigned*) late = v;
+            __threadfence_system();
+        }
+        while (*(volatile const unsigned*) p != v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __nanosleep(200);
+#endif
+        }
         __threadfence_system();
     }
-    while (*(volatile const unsigned*) p != v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-        __nanosleep(200);
-#endif
+    __syncwarp();
+    if (d_flag != nullptr && h_flag != nullptr && tid < n_flag) {
+        d_flag[tid] = *(volatile const int*) (h_flag + tid);
     }
-    __threadfence_system();
-    pdl_trigger();   // (only after the wait: ds4_pdl.cuh)
+    __syncwarp();
+    if (tid == 0) pdl_trigger();   // (only after the wait and flag mirror: ds4_pdl.cuh)
 }
 
 // ---------------------------------------------------------------- the prompt path's expert sets
@@ -1691,6 +1735,8 @@ struct Scratch {
     float* part = nullptr;   // [8][kMaxEmbd]: a token's experts' down outputs
     int8_t *xq = nullptr, *hq = nullptr, *mq = nullptr;   // int8 rows: x [kMaxEnt], h [kMaxEnt * 8], the GEMVs'
     float *xd = nullptr, *hd = nullptr, *md = nullptr;     // [kMaxMvJobs * kMaxMvCols] inputs; their scales
+    int2 *xs = nullptr, *hs = nullptr;                     // (Wave 11B) precomputed IQ1_S sub-block sums (-14*s, -18*s)
+    int* cpu_flag_d = nullptr;   // [kMaxEnt]: VRAM mirror of host cpu_flag written by mx_wait_kernel
 };
 std::mutex g_mu;
 // (by device and stream: the default stream is one handle on every device, and a destroyed stream's handle may come
@@ -1709,7 +1755,10 @@ Scratch* scratch(cudaStream_t s) {
     if (cudaMalloc(&sc.part, (size_t) 8 * kMaxEmbd * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&sc.xq, nx) != cudaSuccess || cudaMalloc(&sc.xd, nx / 32 * 4) != cudaSuccess ||
         cudaMalloc(&sc.hq, nh) != cudaSuccess || cudaMalloc(&sc.hd, nh / 32 * 4) != cudaSuccess ||
-        cudaMalloc(&sc.mq, nm) != cudaSuccess || cudaMalloc(&sc.md, nm / 32 * 4) != cudaSuccess) {
+        cudaMalloc(&sc.mq, nm) != cudaSuccess || cudaMalloc(&sc.md, nm / 32 * 4) != cudaSuccess ||
+        cudaMalloc(&sc.xs, nx / 32 * sizeof(int2)) != cudaSuccess ||
+        cudaMalloc(&sc.hs, nh / 32 * sizeof(int2)) != cudaSuccess ||
+        cudaMalloc(&sc.cpu_flag_d, (size_t) kMaxEnt * sizeof(int)) != cudaSuccess) {
         fail("scratch: cudaMalloc failed");
         return nullptr;
     }
@@ -2365,6 +2414,20 @@ void act_q8k(const float* x, int rows, int k, int8_t* q, float* d, cudaStream_t 
     q8k_quant(x, (size_t) k, rows, k, q, d, s);
     check("act_q8k");
 }
+void act_q8k(const float* x, int rows, int k, int8_t* q, float* d, int2* sums, cudaStream_t s) {
+    q8k_quant(x, (size_t) k, rows, k, q, d, s, sums);
+    check("act_q8k");
+}
+bool win_x_room(const x3::ExpertLayout& lay, int T, int n_embd, int8_t*& q, float*& d, int2*& sums, cudaStream_t s) {
+    if (T < 1 || T > kMaxEnt || lay.fmt != kFmtMXFP4 || mx_role(lay, true) || !iq_q8k() || n_embd % 256 != 0 || n_embd > kMaxEmbd)
+        return false;
+    Scratch* sc = scratch(s);
+    if (sc == nullptr) return false;
+    q = sc->xq;
+    d = sc->xd;
+    sums = expert_type(lay, 0) == iq::kIQ1_SR ? sc->xs : nullptr;   // (the one type whose kernels read them)
+    return true;
+}
 
 void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: a's cpu_part / cpu_flag - the answer's ring slot; the plan itself is device side)
@@ -2406,7 +2469,8 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     m.hq = sc->hq;
     m.hd = sc->hd;
     const bool mx = mx_role(a.lay, false);
-    (mx ? q8_quant : iq_act_quant)(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
+    if (mx) q8_quant(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
+    else iq_act_quant(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
     if (!mx) {   // a low-bit down: ds4_iq's, then the same combine
         iq::Args ia;
         if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "moe_down", false)) return;
@@ -2479,7 +2543,17 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny) {
         ia.hq = sc->hq;
         ia.hd = sc->hd;
     }
-    (mx_gu ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
+    const bool x_sums = !mx_gu && iq_q8k() && a.n_embd % 256 == 0;
+    const bool h_sums = !mx_d && iq_q8k() && a.n_ff % 256 == 0;
+    if (!mx_gu || !mx_d) {
+        ia.xq_planar = 0;
+        ia.hq_planar = 0;
+        ia.xs = x_sums ? sc->xs : nullptr;
+        ia.hs = h_sums ? sc->hs : nullptr;
+    }
+    if (mx_gu) q8_quant(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
+    else if (!a.x_q8k || !iq_q8k() || a.n_embd % 256 != 0)   // (x_q8k: win_x_room's rows, written by hc_msn)
+        iq_act_quant(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s, x_sums ? sc->xs : nullptr);
     // NE begrenzt nur die Einträge je Durchlauf. Beide IQ-Kernel iterieren
     // bis grp_start[g+1], auch wenn mehrere Zeilen denselben Experten wählen.
     const bool compact = moe_skinny::use(skinny >= 1, a.T, a.k, a.n_embd, a.n_ff) && !mx_gu && !mx_d && iq_q8k();
@@ -2489,14 +2563,16 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny) {
     if (mx_gu) launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
     else iq::gate_up(ia, groups, entries, s);
     // (rows of picks not on the device: unused)
-    if (compact)
+    if (compact) {
         pdl_launch(q8k_quant_kernel<true>, dim3((unsigned) (a.n_ff / 256), (unsigned) (a.T * 6)), 256, 0, s,
-                   a.h, (size_t) a.n_ff, a.n_ff, sc->hq, sc->hd, a.plan_ptr);
-    else if (!mx_d && iq_q8k() && a.k == 6)
+                   a.h, (size_t) a.n_ff, a.n_ff, sc->hq, sc->hd, a.plan_ptr, h_sums ? sc->hs : nullptr);
+    } else if (!mx_d && iq_q8k() && a.k == 6) {
         pdl_launch(q8k_quant_kernel<false, 6>, dim3((unsigned) (a.n_ff / 256), (unsigned) (a.T * 8)), 256, 0, s,
-                   a.h, (size_t) a.n_ff, a.n_ff, sc->hq, sc->hd, a.plan_ptr);
-    else
-        (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
+                   a.h, (size_t) a.n_ff, a.n_ff, sc->hq, sc->hd, a.plan_ptr, h_sums ? sc->hs : nullptr);
+    } else {
+        if (mx_d) q8_quant(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
+        else iq_act_quant(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s, h_sums ? sc->hs : nullptr);
+    }
     if (mx_d) launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
     else iq::down(ia, groups, entries, s);
     if (a.do_combine) win_combine(a, s);
@@ -2619,14 +2695,29 @@ bool combine_vec_check(int dev, std::string& err) {
     return true;
 }
 
+void wait_late(const unsigned* p, unsigned v, unsigned* late, cudaStream_t s, bool hw_wait) {
+    if (p == nullptr) return;
+    const bool hw = hw_wait && graphs::t_mode == graphs::Mode::kEager;
+    if (hw && late != nullptr) pdl_launch(mx_late_kernel, 1, 32, 0, s, p, v, late);
+    if (!hw || !stream_wait_eq(p, v, s))
+        pdl_launch(mx_wait_kernel, 1, 32, 0, s, p, v, late, nullptr, nullptr, 0);
+}
+
 void win_combine(const x3::WinArgs& a, cudaStream_t s, cudaEvent_t ready, bool* valid, bool hw_wait) {
     graphs::Dyn dyn;
+    int* cached_flag = nullptr;
     if (a.wait_ptr != nullptr) {
         // (Never while a graph is captured. The stamp goes first: it must see whether the answer was there in time.)
         const bool hw = hw_wait && graphs::t_mode == graphs::Mode::kEager;
         if (hw && a.wait_late != nullptr) pdl_launch(mx_late_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val, a.wait_late);
-        if (!hw || !stream_wait_eq(a.wait_ptr, a.wait_val, s))
-            pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val, a.wait_late);
+        if (!hw || !stream_wait_eq(a.wait_ptr, a.wait_val, s)) {
+            if (a.cpu_flag != nullptr && a.cpu_picks == nullptr && a.T > 0 && a.T <= kMaxEnt) {
+                if (Scratch* sc = scratch(s); sc != nullptr) cached_flag = sc->cpu_flag_d;
+            }
+            pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val, a.wait_late,
+                       cached_flag != nullptr ? a.cpu_flag : nullptr, cached_flag,
+                       cached_flag != nullptr ? a.T : 0);
+        }
     }
     if (ready && cudaEventRecord(ready, s) != cudaSuccess && valid) *valid = false;
     CombArgs c{};
@@ -2635,7 +2726,7 @@ void win_combine(const x3::WinArgs& a, cudaStream_t s, cudaEvent_t ready, bool* 
     c.part = a.part;
     c.cpu_part = a.cpu_part;
     c.cpu_stride = a.cpu_stride != 0 ? a.cpu_stride : (size_t) a.n_embd;
-    c.cpu_flag = a.cpu_flag;
+    c.cpu_flag = cached_flag != nullptr ? cached_flag : a.cpu_flag;
     c.cpu_picks = a.cpu_picks;
     c.cpu_pick_stride = a.cpu_pick_stride;
     c.cpu_pmask = a.cpu_pmask;
