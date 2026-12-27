@@ -6,22 +6,35 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 
 ## Targets
 
-| Metric | Dec 17 baseline | Dec 19 (warm, production) | Target | Measured with |
+| Metric | Dec 17 baseline | [Dec 26 (production)](data/2026-12-26-production/) | Target | Measured with |
 |---|---|---|---|---|
-| Decode, one user | 42–45 tok/s | 43.5 thinking / 60.0 code / 105 edits tok/s | **75–90**, stretch 100 ([CEILING.md](CEILING.md)) | engine tok/s, per-step anatomy |
-| Decode, two users | ~55 total (~27 each) | not re-measured | **≥ 45 each** | multi-agent load generator, 2 clients |
-| Prefill, agent turn on cache hit (~2.6K new) | ~720 tok/s | ~860 tok/s (gate) | **≥ 1,000 tok/s** lossless, stretch 1,200 | agent bench |
+| Decode, one user | 42–45 tok/s | **69.4 thinking / 96.9 code** tok/s (edits 162.1 on Dec 25) | **75–90**, stretch 100 ([CEILING.md](CEILING.md)) | engine tok/s, per-step anatomy |
+| Decode, two users | ~55 total (~27 each) | **46.0 each** | **≥ 45 each** | multi-agent load generator, 2 clients |
+| Prefill, agent turn on cache hit (~2.6K new) | ~720 tok/s | not re-measured (Dec 19: ~860 tok/s) | **≥ 1,000 tok/s** lossless, stretch 1,200 | agent bench |
 | TTFT, agent turn (warm) | 3.5 s median | not re-measured | **≤ 2.5 s**, stretch 2 s | agent bench |
-| TTFT, short turn (≤ 200 new tokens) | 0.8–1.5 s | read 0.33 / 0.63 / 0.96 s at ~15 / 50 / 110 new tokens | **< 0.5 s** | small-turn bench |
+| TTFT, short turn (≤ 200 new tokens) | 0.8–1.5 s | 1.28 s at 380–820 new tokens (Dec 19: read 0.33 / 0.63 / 0.96 s at ~15 / 50 / 110) | **< 0.5 s** | small-turn bench |
 | Fixed overhead per turn (server + engine) | ~1.6 s | not re-measured | **< 0.4 s** | TTFT at zero new tokens |
 | Long read (~180K) | ~1,000 tok/s | not re-measured | **≥ 1,500 tok/s** | engine read time |
-| Cold read, 20K | ~690 tok/s | not re-measured | **≥ 1,200 tok/s** | engine read time |
+| Cold read, 20K | ~690 tok/s | **2,004 tok/s** at 13.3K | **≥ 1,200 tok/s** | engine read time |
 | Unexpected full re-reads | several per day | not re-measured | **0** | reuse-check event log |
 | Pause of user B while user A's prompt is read | up to ~7 s | not re-measured | **≤ 2 s** | gaps between stream events |
-| Three active slots | — | — | **40–50 tok/s each** | slowest slot and simultaneous five-second windows |
-| Context per slot | 262K, 2 slots | 262K, 2 slots | **3 slots × 262K** | engine start |
-| Server headroom while serving | ~4 GB available, IO pressure ~30 % (Dec 17) | ~10 GB available | **≥ 8 GB available, IO pressure < 10 %** | `free`, `/proc/pressure/io` |
+| Three active slots | — | 36.6 tok/s each, pooled | **40–50 tok/s each** | slowest slot and simultaneous five-second windows |
+| Context per slot | 262K, 2 slots | **3 slots × 262K** | **3 slots × 262K** | engine start |
+| Server headroom while serving | ~4 GB available, IO pressure ~30 % (Dec 17) | ~5 GB available in the window | **≥ 8 GB available, IO pressure < 10 %** | `free`, `/proc/pressure/io` |
 | Correctness | — | — | pair = solo bit-exact, needle test passes | pair check, `--opt15-check`, needle |
+
+## Status (Dec 27, 2026)
+
+Production runs `d64bc02`. [Current speed](data/2026-12-26-production/): solo code **96.9 tok/s**, solo reasoning **69.4**, two users
+**46.0** each, three **36.6** each, cold 13.3K prefill **2,004 tok/s**. Solo and prefill gained since Wave 8, two and three
+users did not. Next:
+
+1. Measure Wave 15 on the V100s. Its switches are on [`w15/int`](https://github.com/luis-7654/voltaseek/tree/w15/int),
+   off by default and green in CI. None has a GPU timing yet.
+2. Move the Engram table to its own NVMe. One disk stall of 12 s took the average of three users from 36.6 to 33.6 tok/s.
+3. Raise the reload limit at the start (B13 in [BUGS.md](BUGS.md)), so that a restart after many expert exchanges works.
+4. Decide between speed and closeness to the model. `MAYA_DS4_RAM_SKIP_W=0.18` with `DS4_ROUTE_PRIOR=0.30` takes the KL from
+   0.082 to 0.064 for about 8 % longer rounds.
 
 ## Status (Dec 22, 2026)
 

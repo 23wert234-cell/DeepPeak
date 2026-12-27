@@ -2,6 +2,33 @@
 
 Times in UTC, 2026.
 
+**Dec 26, 23:43 to Dec 27, 00:14 UTC.** Closed to measure the [KL against exact routing](data/2026-12-26-production/#quality),
+**0.082**. The first restart failed. After 1,006 expert exchanges the engine had to reload 8.5 GB, above the limit of
+8,192 MB, and [refused to start](BUGS.md) (B13). It came back with an expert profile that puts the missing experts on the GPUs.
+
+**Dec 26, 22:44–23:24 UTC.** [Measured production](data/2026-12-26-production/) while screening eight live switches: solo code
+**96.9 tok/s**, solo reasoning **69.4**, two users **46.0** each, three **36.6** each (33.6 with one 12 s disk stall), cold
+13.3K prefill **2,004 tok/s**, 24 of 24 tasks right. None of the switches won.
+
+**Dec 26, 15:03 UTC.** `d64bc02` went live. Tools that a client loads through its tool search reach the model as native
+definitions, which ends a loop of repeated searches. FLy no longer accepts substitutes for control and tool-call tokens
+(B12). The start checks compare the sparse attention and the indexer with independent references. `79cd294` had brought
+the first version of the tool search at 13:37.
+
+**Dec 26, 12:15 UTC.** `TLLX_LIVE_index_v7` went from 3 back to 2. Mode 3 decoded nearly all FP4 code words wrong (B11).
+
+**Dec 26, 09:49 UTC.** `3b07e04` repaired the FP16 sparse attention (B10), wrong since Wave 8. Long conversations had started to
+loop in their reasoning. With the fix 24 of 24 tasks were right. FP16 combine and lookup in reasoning were
+switched off as a precaution. **The speeds of Wave 8 to 14 below were measured with the faulty attention.**
+
+**Dec 26, 05:41 UTC.** Waves 10 to 14 went live on `8e896d3` after six night windows (`w128`–`w133`): CPU lane sums in AVX2,
+Engram reads ahead per draft stage, fewer kernel launches a round, and prompt compression on all 80 SMs. In `w133`: solo 80.9 tok/s on code and reasoning together, solo edits 176.7, two users 47.3 each, three 37.6 each,
+cold 13.3K prefill 1,952 tok/s.
+
+**Dec 25, 22:36 UTC.** Wave 9 went live on `cce7fa3`. Parts of the drafter moved to RAM and the Engram projection is split across
+both cards, which leaves room for 3,497 experts in VRAM, 192 more than before. In `w125`: two users about 46 tok/s each, three
+35–37 each, 24 of 24 tasks right.
+
 **Dec 25, 15:59 UTC.** [Wave 8](data/2026-12-25-wave8/) went live on `3a81da3` (`b170271` on `main`, `w123`/`w124c`): solo code **92.3 tok/s** (`52.2 ms/R`, peak 103.8), solo reasoning **61.8 tok/s** (`55.6 ms/R`, peak 73.1), solo edits **162.1 tok/s**, two users **45.4 tok/s** each (`61.1 ms/R`, −20.1% vs Wave 7), three users **37.2 tok/s** each (`79.0 ms/R` full steps, `80.6 ms/R` acceptance, CPU lane `91 → 59 ms/R`), cold 13.3K prefill **1,724 tok/s** (99.3K beside 2 users **1,639 tok/s**). Brings BF16 router + FP16 mHC (`+69` experts/GPU), cost-weighted knapsack, 7 GiB flat Engram cache (`Q4X` off, 15.2 GiB free RAM), `DS4_RESPS_NUMA=1`, `MAYA_DS4_POOL_FETCH=1`, `DS4_W4_LANE_MEMBER=1`, 0 B SM70 cubin spills, and 12 bit-verified live switches (`moe_skinny=3`, `ar2_one=1`, `q6r_v5=2`, `q8r_rows=1`, `iq2_one=1`, `iq1_one=1`, `iq1_fast8=1`, `iq_act_copy=1`, `n8_pair/sign=1`, `EG_JOINT=1`, `eg_early=2`, `pp_router_blas=2`). 23/24 quality tasks right (84.4 tok/s), 0 errors.
 
 **Dec 25, 04:06 UTC.** Wave 6 + Wave 7 went live on `a96c15d` (`w121`/`w122`): solo code 88.6 tok/s, solo reasoning 57.6, solo edits 153.5, two users 44.8 each, three 31.5 each, cold 13.3K prefill 1,679–1,880 tok/s. Added Volta FP16-WMMA sparse attention v2 (`sparse_v2=4`), DP4A indexer (`index_v7=2`), `Q8_0_R` + `Q6_K_R` wide staged GEMVs, `IQ2_XS_R` planes with 96 KiB MaxShared carveout, `fly_gpu=1`, `launch_free=1`, `ahead_off=1`, `direct_ring=1`, `DS4_PP_AR2=2`, `pp_sparse_fp16=1`, and `MAYA_DS4_NUMA_HQ=1`.

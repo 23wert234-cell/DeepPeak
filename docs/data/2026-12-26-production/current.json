@@ -1,0 +1,91 @@
+{
+  "w135_production": {
+    "solo_code": {
+      "tok_s": 96.89,
+      "ms_round": 44.0,
+      "tok_round": 4.27
+    },
+    "solo_reasoning": {
+      "tok_s": 69.41,
+      "ms_round": 48.4,
+      "tok_round": 3.36
+    },
+    "two": {
+      "tok_s": 45.99,
+      "ms_round": 65.7,
+      "tok_round": 3.02
+    },
+    "three": {
+      "tok_s": 36.58,
+      "ms_round": 82.1,
+      "tok_round": 3.0
+    },
+    "three_with_stall": {
+      "tok_s": 33.63,
+      "ms_round": 89.4,
+      "tok_round": 3.01
+    },
+    "three_all_active": {
+      "tok_s": 34.66,
+      "ms_round": 87.8,
+      "tok_round": 3.04
+    },
+    "prefill_13k": {
+      "tok_s": 2004.1,
+      "first_token_s": 6.76,
+      "prompts": 4
+    },
+    "prefill_7k": {
+      "tok_s": 1883.9,
+      "first_token_s": 3.8,
+      "prompts": 32
+    },
+    "prefill_short": {
+      "tok_s": 463.2,
+      "first_token_s": 1.28,
+      "prompts": 24
+    }
+  },
+  "w123_wave8": {
+    "solo_code": {
+      "tok_s": 92.32,
+      "ms_round": 52.2,
+      "tok_round": 4.82
+    },
+    "solo_reasoning": {
+      "tok_s": 61.78,
+      "ms_round": 55.6,
+      "tok_round": 3.44
+    },
+    "solo_code_same_prompts": {
+      "tok_s": 94.46,
+      "ms_round": 52.1,
+      "tok_round": 4.92
+    },
+    "solo_reasoning_same_prompts": {
+      "tok_s": 62.19,
+      "ms_round": 54.4,
+      "tok_round": 3.38
+    },
+    "two": {
+      "tok_s": 45.44,
+      "ms_round": 61.1,
+      "tok_round": 2.77
+    },
+    "three": {
+      "tok_s": 37.21,
+      "ms_round": 79.0,
+      "tok_round": 2.94
+    },
+    "three_all_active": {
+      "tok_s": 36.19,
+      "ms_round": 84.2,
+      "tok_round": 3.05
+    },
+    "prefill_13k": {
+      "tok_s": 1724.2,
+      "first_token_s": 7.78,
+      "prompts": 2
+    }
+  }
+}
