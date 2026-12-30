@@ -4,9 +4,9 @@
 
 | | |
 |---|---|
-| Status | Draft 2, 30 December 2026. voltaseek is imported. None of DeepPeak's own work is implemented yet. |
+| Status | Draft 3, 30 December 2026. voltaseek is imported. None of DeepPeak's own work is implemented yet. |
 | Target | One machine: Penguin Relion XE1114GT, 2× Xeon Gold 6138, 2× Tesla V100-PCIE-16GB |
-| Model | DeepSeek-V4.1-Flash-1214 at Q2 (`UD-Q2_K_XL`), then Q3 (`UD-IQ3_XXS`). No IQ1 quants |
+| Model | DeepSeek-V4.1-Flash-1214 at Q3 (`UD-IQ3_XXS`), with Q2 (`UD-Q2_K_XL`) as the faster option. No IQ1 quants |
 | Starting point | A fork of [voltaseek](https://github.com/luis-7654/voltaseek) at `46aea7bc`. MIT, except the Qwen4 engine, which DeepPeak does not use |
 
 Every number carries a label:
@@ -16,9 +16,10 @@ Every number carries a label:
 | **[S]** | Sourced: published or measured by someone else, listed in [Appendix A](#appendix-a-sources) |
 | **[D]** | Derived: calculated here from sourced numbers |
 | **[P]** | To be probed on the target before anyone relies on it |
+| **[T]** | Read on the target server, 30 December 2026 |
 | **[G]** | Goal: chosen by us |
 
-No number in this document was measured on the target server.
+No speed in this document was measured on the target server. Only its memory layout, memory use and disks were read there.
 
 ## Contents
 
@@ -60,7 +61,7 @@ Appendices: [A: Sources](#appendix-a-sources) · [B: Terms](#appendix-b-terms) �
 
 ### 1.2 Three findings that shape the design
 
-**Memory layout decides whether CPU kernels matter at all.** With six memory channels per socket, the main CPU kernels have about 1.5–1.9× of headroom. With three, the existing AVX2 code would already be faster than memory can feed it, and new one-token CPU kernels would gain almost nothing. 384 GB can be installed either way. See [5.2](#52-cpu-memory-floor).
+**Memory layout decides whether CPU kernels matter at all.** With six memory channels per socket, the main CPU kernels have about 1.5–1.9× of headroom. With three, the existing AVX2 code would already be faster than memory can feed it, and new one-token CPU kernels would gain almost nothing. **This server has all six channels per socket filled, at 2666 MT/s [T], so CPU kernels are worth writing.** See [5.2](#52-cpu-memory-floor).
 
 **A simple AVX-512 port can be slower than AVX2.** Swapping the one unsupported instruction in voltaseek's IQ2_XXS kernel compiles to 304 instructions per block. The front end needs at least 76 cycles for that, against a memory budget of about 25. A version with vectorised sign decoding compiles to 116. Forge therefore screens candidates by instruction count before spending benchmark time. See [8.2](#82-worked-example-iq2_xxs-one-token).
 
@@ -76,12 +77,12 @@ Appendices: [A: Sources](#appendix-a-sources) · [B: Terms](#appendix-b-terms) �
 
 ### 2.2 Targets
 
-| Workload | voltaseek at IQ1, 26 Dec [S] | Floor at Q2 [G] | Goal at Q2 [G] | Stretch at Q2 [G] |
+| Workload | voltaseek at IQ1, 26 Dec [S] | Floor at Q3 [G] | Goal at Q3 [G] | Stretch at Q3 [G] |
 |---|---:|---:|---:|---:|
-| Code, one user | 96.9 tok/s, 44.0 ms/round | 65 | 90 | 115 |
-| Reasoning, one user | 69.4 tok/s, 48.4 ms/round | 45 | 65 | 82 |
-| Two users, each | 46.0 tok/s, 65.7 ms/round | 30 | 43 | 55 |
-| Three users, each | 36.6 tok/s, 82.1 ms/round | 24 | 34 | 43 |
+| Code, one user | 96.9 tok/s, 44.0 ms/round | 60 | 85 | 110 |
+| Reasoning, one user | 69.4 tok/s, 48.4 ms/round | 42 | 60 | 78 |
+| Two users, each | 46.0 tok/s, 65.7 ms/round | 28 | 40 | 52 |
+| Three users, each | 36.6 tok/s, 82.1 ms/round | 22 | 32 | 40 |
 | Prefill, 13.3K new tokens | 2,004 tok/s | 1,300 | 1,800 | 2,400 |
 | First token, 380–820 new tokens | 1.28 s | 1.8 s | 1.2 s | 0.9 s |
 
@@ -120,10 +121,13 @@ Every published result lists its quant, KL, top-token agreement and routing sett
 | Vector units | AVX-512 F, CD, BW, DQ, VL | No VNNI, VBMI, BITALG, VPOPCNTDQ, BF16 or AMX |
 | All-core turbo | 2.7 GHz scalar, 2.3 GHz AVX2, 1.9 GHz AVX-512 [S] | 512-bit code must do clearly more per cycle to win |
 | L3 | 27.5 MB per socket | One 7–11 MB expert fits, a layer's set does not |
-| Memory | 372 GiB usable, about 214 GiB available, no swap | Room for larger quants. Running out of memory kills processes |
+| Memory | 24× 16 GB DDR4 at 2666 MT/s, two DIMMs on each of 12 channels [T] | Full bandwidth, 128 GB/s per socket in theory |
+| Free memory | 372 GiB usable, 356 GiB available with `maya-ds4` running, no swap [T] | Q3 fits. Running out of memory still kills processes |
 | NUMA | 2 nodes | Weights and threads must stay on the same socket |
 | GPU | 2× Tesla V100-PCIE-16GB | Compute capability 7.0, FP16 tensor cores only |
-| Storage | 2× 970 EVO Plus 500 GB | One holds the OS, the other is mostly unused |
+| OS disk | 970 EVO Plus 500 GB, btrfs, 456 GiB free [T] | Room for a Q3 download |
+| Data disk | 970 EVO Plus 500 GB, btrfs, 70 % used, 139 GiB free, mounted at `~/deepseek` [T] | **In use. Never format it** |
+| Engine | A `maya-ds4` process is already running [T] | Find out its build, model and settings before M1 |
 | OS | Ubuntu 26.04.1, kernel 7.0.0-56 | CUDA 12 builds need a container |
 
 ### 3.2 GPU limits
@@ -137,11 +141,10 @@ Every published result lists its quant, KL, top-token agreement and routing sett
 
 | Question | Why it matters | Default until probed |
 |---|---|---|
-| DIMM count, size, speed, channels used | Decides whether one-token CPU kernels can gain anything | Assume the worse case |
 | PCIe width and NUMA node of each GPU | All-reduce and expert upload time | x16, one GPU per socket |
 | GPU peer-to-peer support | All-reduce without a detour through host RAM | Not available |
-| What uses the other ~158 GiB of RAM | Could allow a larger quant or Engram in RAM | Not reclaimable |
-| Contents of the second NVMe | It must not be overwritten | Holds data |
+| Which model and build `maya-ds4` runs now | It may serve as the baseline, and its Engram tables could be reused | Unknown |
+| Contents of `~/deepseek` | Decides how much must be downloaded | Keep everything |
 | Real AVX-512 clocks under this workload | Choice between 256-bit and 512-bit code | The table above |
 
 ---
@@ -154,7 +157,7 @@ Every published result lists its quant, KL, top-token agreement and routing sett
 |---|---|---|
 | D1 | Fork voltaseek and keep its history | Same GPUs, same model, measured results and a live plugin loader. MIT, except the Qwen4 engine, which needs an attribution notice if shared (`engine/LICENSES.md`) |
 | D2 | Model: `DeepSeek-V4.1-Flash-1214` | The model voltaseek is tuned for |
-| D3 | Main quant: Unsloth `UD-Q2_K_XL`. Second: `UD-IQ3_XXS`. No IQ1 quants | Better answers. Q2 fits today, Q3 needs more free RAM |
+| D3 | Main quant: Unsloth `UD-IQ3_XXS`. Faster option: `UD-Q2_K_XL`. No IQ1 quants | Better answers, and Q3 fits with plenty of room |
 | D4 | CUDA 12.9.1, `sm_70`, `g++-13`, in a container | Last toolkit line with Volta |
 | D5 | CPU build: `-march=skylake-avx512 -mprefer-vector-width=256` | Lets 512-bit code be an explicit choice per kernel |
 | D6 | Bit-exact kernels first | They need no quality debate |
@@ -164,16 +167,16 @@ Every published result lists its quant, KL, top-token agreement and routing sett
 
 ### 4.2 Which quant fits
 
-Expert sizes were read from the GGUF headers [S]. "Total" is the engine's own figure for VRAM and RAM together, in `engine/docs/MODELS.md` [S]. The server has about 264 GB: 230 GB of available RAM (214 GiB) and 34 GB of VRAM. "Left over" must cover context, buffers, the Engram cache and a safety reserve [D].
+Expert sizes were read from the GGUF headers [S]. "Total" is the engine's own figure for VRAM and RAM together, in `engine/docs/MODELS.md` [S]. The server has about 416 GB: 382 GB of available RAM (356 GiB [T]) and 34 GB of VRAM. "Left over" must cover context, buffers, Engram and a safety reserve [D].
 
 | Quant | Experts | Total | Left over | Use |
 |---|---:|---:|---:|---|
-| `UD-IQ2_XXS` | 157 GB | 166 GB | 98 GB | Fallback if RAM is short |
-| **`UD-Q2_K_XL`** | **191 GB** | **200 GB** | **64 GB** | **Main profile** |
-| **`UD-IQ3_XXS`** | **224 GB** | **234 GB** | **30 GB** | **Q3 profile, once about 30 GB more RAM is free** |
-| `UD-IQ3_S` | 253 GB | 263 GB | 1 GB | Only if most of the other ~158 GiB of RAM is freed |
+| `UD-Q2_K_XL` | 191 GB | 200 GB | 216 GB | Faster option |
+| **`UD-IQ3_XXS`** | **224 GB** | **234 GB** | **182 GB** | **Main profile: the fastest Q3** |
+| `UD-IQ3_S` | 253 GB | 263 GB | 153 GB | Higher quality, about 13 % more bytes per expert |
+| `UD-Q3_K_XL` | – | 283 GB | 133 GB | Highest-quality Q3, slowest |
 
-**Q3 is tight, not impossible.** With no swap, running out of memory kills the engine. Try it only after the probe shows what else uses the RAM.
+**At Q3 the Engram tables may fit in RAM too.** The IQ4_NL tables take about 111 GB, which leaves about 71 GB. The Q6_K tables take about 161 GB, which leaves only about 21 GB and is too tight for a server without swap.
 
 Despite their names, both quants mix formats. **These are the CPU kernel targets:**
 
@@ -246,7 +249,8 @@ The table assumes 80 % of theoretical bandwidth and 20 busy cores per socket [D]
 Consequences:
 
 - **Six channels:** write decode kernels. IQ3_XXS comes first, with a target of about 36 cycles per block at 1.9 GHz, or 44 at 2.3 GHz.
-- **Three channels:** stop work on one-token decode kernels. Favour more GPU experts and calls with several tokens, which read each block only once. Adding DIMMs would help more than any kernel.
+- **This server has six channels at 2666 MT/s [T].** Use the first column. The probe still has to measure the real bandwidth.
+- **If there were only three channels:** stop work on one-token decode kernels. Favour more GPU experts and calls with several tokens, which read each block only once. Adding DIMMs would help more than any kernel.
 - **Memory matters more than it did at IQ1.** Q2 and Q3 have more bytes per weight and are often easier to decode, so memory limits them sooner.
 - **Recoding is not free.** A format that is easier to decode but larger wins only while decoding is slower than its own memory floor.
 
@@ -435,8 +439,8 @@ The engine stays loaded throughout. voltaseek re-reads its live-switch file betw
 | 60–85 GB/s | Recompute floors, work only on slots with ≥ 1.2× headroom |
 | < 60 GB/s | Close one-token CPU slots, move effort to the GPU and placement |
 | A GPU link below x16 | Report it as a hardware fix to make before software work |
-| `available_gib` < 200 | Refuse to load `UD-Q2_K_XL` and list the largest processes |
-| `available_gib` ≥ 245 | Allow the Q3 profile, `UD-IQ3_XXS` |
+| `available_gib` < 245 before loading | Refuse to load `UD-IQ3_XXS`, offer `UD-Q2_K_XL` and list the largest processes |
+| `available_gib` < 200 before loading | Refuse to load either |
 
 ---
 
@@ -528,7 +532,7 @@ s    = (x >> 27) | 1;                                  // equals 2 * (x >> 28) +
 |---|---|---|---|
 | C-01 | All | Add the `skx512` tier: F, BW, VL and DQ without VNNI or VBMI | Wrong dispatch on other CPUs |
 | C-02 | IQ2_XXS, 1 token | Finish [8.2](#82-worked-example-iq2_xxs-one-token) | Shuffle port |
-| **C-03** | **IQ3_XXS, 1 token. Top priority** | Reuse C-02's sign and scale decoder. Codebook bytes take only 8 values, so hold them as 3-bit codes in registers. Always test a 256-bit version | The existing 512-bit version lost to AVX2 |
+| **C-03** | **IQ3_XXS, 1 token. Top priority: the largest format without good 512-bit code at both Q2 and Q3** | Reuse C-02's sign and scale decoder. Codebook bytes take only 8 values, so hold them as 3-bit codes in registers. Always test a 256-bit version | The existing 512-bit version lost to AVX2 |
 | C-04 | IQ3_S, 1 token | Load the plain sign bytes straight into masks, new codebook lookup | 512 codebook entries |
 | C-05 | IQ2_S, 1 token | Load the plain sign bytes straight into masks, new codebook lookup | 1,024 codebook entries |
 | C-06 | IQ2_XS | Tune the existing 512-bit rows | Small gain |
@@ -595,18 +599,18 @@ The largest change. One kernel would run a whole half-layer without returning to
 
 | ID | Change | Why | Class |
 |---|---|---|---|
-| S-01 | Engram tables on their own NVMe | One disk stall cut voltaseek's three-user speed from 36.6 to 33.6 tok/s [S] | Exact |
-| S-02 | Engram row cache in RAM, starting at 10 GB | Larger quants leave less room, so the tables stay on NVMe. This makes S-01 more important | Exact |
+| S-01 | Engram tables in RAM if they fit, else on the NVMe without the OS | One disk stall cut voltaseek's three-user speed from 36.6 to 33.6 tok/s [S] | Exact |
+| S-02 | If the tables stay on NVMe: a large row cache, 60 GB or more | About 182 GB is left over at Q3 | Exact |
 | S-03 | Compute cache misses on the CPU, upload in the background | Uploading an expert takes roughly 10–15× as long as computing it here [D] | Exact |
 | S-04 | Choose VRAM experts by measured cost, not only by use count | Formats differ in CPU time per expert | Exact |
 | S-05 | Less aggressive routing shortcuts | Two settings lower KL from 0.082 to 0.064 for about 8 % longer rounds [S] | Quality gain |
-| S-06 | Free RAM for the Q3 profile | Moving or limiting other services makes `UD-IQ3_XXS` safe | Needs a person |
+| S-06 | Test `UD-IQ3_S` | Better answers for about 13 % more bytes per expert | Lossy class |
 | S-07 | Raise `DS4_COPY_REFILL_MB` above 8,192 | voltaseek once refused to restart after many expert exchanges (B13) | Reliability |
 | S-08 | `performance` governor, no automatic NUMA balancing | Stable timing | Exact |
 | S-09 | Engine CPUs isolated from other services | On voltaseek's box this cut the lane from 40.0 to 35.9 ms [S] | Exact |
 | S-10 | Draft length per workload | Tokens per round multiplies every other gain | Exact |
 
-**S-01 needs a person.** Look at the disk, confirm it is empty, then format it by hand. No DeepPeak command formats disks.
+**The data disk is not empty.** It is 70 % full and holds `~/deepseek` [T]. No DeepPeak command formats disks or deletes models.
 
 ---
 
@@ -1026,7 +1030,7 @@ CREATE TABLE lesson (
 ```toml
 [model]
 name = "DeepSeek-V4.1-Flash-1214"
-quant = "UD-Q2_K_XL"          # later "UD-IQ3_XXS"
+quant = "UD-IQ3_XXS"          # faster option: "UD-Q2_K_XL"
 pack_dir = "/data/deeppeak/pack"
 engram_dir = "/data/deeppeak/engram"
 
@@ -1077,7 +1081,7 @@ Each milestone ends when its exit test passes. The order matters more than the d
 | | Milestone | Exit test |
 |---|---|---|
 | **M0** | Probe | `hw.json` complete, floors recomputed, memory question answered |
-| **M1** | Baseline | Fork builds for `sm_70` and Skylake, `UD-Q2_K_XL` answers correctly, speed and KL measured with [14](#14-benchmark-protocol), GPU trace repeated, targets in [2.2](#22-targets) replaced |
+| **M1** | Baseline | Fork builds for `sm_70` and Skylake, `UD-IQ3_XXS` answers correctly, speed and KL measured with [14](#14-benchmark-protocol), GPU trace repeated, targets in [2.2](#22-targets) replaced |
 | **M2** | Judge | Rejects every broken kernel, accepts every current kernel, runs as its own user |
 | **M3** | First hand-written kernel | C-01 and C-02 pass the judge and reach T-5, or are rejected with a measured reason |
 | **M4** | CPU plugins | A kernel is swapped live under load with no wrong result |
@@ -1085,7 +1089,7 @@ Each milestone ends when its exit test passes. The order matters more than the d
 | **M6** | Forge, GPU | GPU plugin slots run through the same loop |
 | **M7** | Engine patches | G-01 to G-03 measured, all-reduce tuned |
 | **M8** | Continuous operation | Runs in idle time for two weeks with no user-visible fault |
-| **M9** | Q3 profile | `UD-IQ3_XXS` runs with at least 16 GiB of RAM free, published next to the Q2 profile. May start any time after M1 if the RAM is there |
+| **M9** | Second profile | `UD-Q2_K_XL` or `UD-IQ3_S`, published next to the main profile |
 
 **Check after M1:** if the profile does not match [5.4](#54-where-gpu-time-goes), reorder the backlog before writing kernels.
 
@@ -1099,7 +1103,7 @@ Each milestone ends when its exit test passes. The order matters more than the d
 | 2 | Write `deeppeak probe` | – | JSON matches [7.3](#73-output) |
 | 3 | Run the probe on the target and record DIMMs and PCIe | 2 | Decisions filled in |
 | 4 | Container build with CUDA 12.9.1 for `sm_70` | 1 | `maya-ds4 --version` works |
-| 5 | Download and pack `UD-Q2_K_XL` (`deepseek-1214-ud-q2_k_xl`, 361 GB with the Engram tables) | 4 | Checksums match |
+| 5 | Check `~/deepseek` first, then download and pack what is missing of `UD-IQ3_XXS` (`deepseek-1214-ud-iq3_xxs`, 395 GB with the Engram tables) | 4 | Checksums match |
 | 6 | Start script with NUMA, threads and memory limit | 3, 5 | A prompt is answered |
 | 7 | Fixed prompt set and `bench/plans` | 6 | A-versus-A within 1 % |
 | 8 | Baseline report with KL | 7 | `docs/RESULTS.md` has its first row |
@@ -1115,9 +1119,9 @@ Each milestone ends when its exit test passes. The order matters more than the d
 | 18 | Sandbox units | – | Network, file and time limits tested |
 | 19 | Author tools and prompt templates | 14, 17 | A compiling draft from the local model |
 | 20 | Detectors X-01 to X-09 | 8, 14 | Finds C-02 without being told |
-| 21 | IQ3_XXS kernel (C-03), the largest format at Q2 | 13 | T-3 result recorded |
+| 21 | IQ3_XXS kernel (C-03) | 13 | T-3 result recorded |
 | 22 | First Forge campaign on one slot | 16–20 | M5 exit test |
-| 23 | Engram on its own NVMe (S-01) | 3, a person's approval | No round waits over 100 ms for disk |
+| 23 | Engram in RAM or on the data disk (S-01) | 3 | No round waits over 100 ms for disk |
 | 24 | Canary checks and rollback | 16 | Injected fault rolls back |
 
 ---
@@ -1126,10 +1130,10 @@ Each milestone ends when its exit test passes. The order matters more than the d
 
 | Risk | Likelihood | Effect | Response |
 |---|---|---|---|
-| Memory uses half its channels | Unknown | CPU kernels cannot gain | Probe first. Move DIMMs or change priorities |
+| Real memory bandwidth is well below theory | Low | CPU kernels gain less | Measure it before writing kernels |
 | AVX-512 clock drop cancels the gain | High for some formats | Wasted work | Always test a 256-bit variant |
 | DeepSeek writes plausible but wrong kernels | High | Wrong answers | Judge, canary, exact class only |
-| The Q2 model is too weak to write good kernels | Medium | Slow progress | Smaller steps, more tools, Q3 for THINK phases |
+| The Q3 model is too weak to write good kernels | Medium | Slow progress | Smaller steps, more tools, a larger quant for THINK phases |
 | Benchmark noise creates false wins | High | Regressions | Fresh prompts, A-versus-A runs |
 | Kernel hangs the GPU | Medium | Service outage | Separate process, timeout, stop on Xid |
 | Out of memory without swap | Medium | Engine killed | Memory limit, refuse to start below the reserve |
@@ -1141,9 +1145,9 @@ Each milestone ends when its exit test passes. The order matters more than the d
 
 ## 21. Open questions
 
-1. How are the DIMMs installed? Nothing else affects the CPU plan as much.
-2. What uses the other ~158 GiB of RAM, and can it move?
-3. Is the second NVMe really empty, and may it hold the Engram tables?
+1. Which build, model and settings does the running `maya-ds4` use?
+2. What is in `~/deepseek`, and which files must stay?
+3. May the running engine be stopped for tests, and when?
 4. Is speed or answer quality more important once both beat the baseline?
 5. How many people use the server at once, and when is it idle?
 6. Should DeepPeak stay private? If it becomes public, voltaseek's licence and notices must stay in place.
