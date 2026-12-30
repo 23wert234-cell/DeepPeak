@@ -1,0 +1,318 @@
+// maya-ds4's Engram reader (src/ds4/ds4_engram_io.hpp): a batch read ahead (submit low) waits behind the others - a
+// prompt's next part's rows behind the decode's - and every read gives the file's bytes either way.  A file in the
+// temp folder, the reader's own threads; no model, no GPU.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "../src/ds4/ds4_engram_io.hpp"
+
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <memory>
+#include <random>
+#include <unordered_map>
+#include <unordered_set>
+#include <unistd.h>
+#include <vector>
+
+using maya::ds4::EgBatch;
+using maya::ds4::EgRead;
+using maya::ds4::EgReader;
+using maya::ds4::EgRowCache;
+
+namespace {
+
+constexpr uint32_t kRow = 64;
+std::vector<uint8_t> data;
+
+void test_row_cache(bool bench) {
+    // 1. Edge cases: cap=0, cap=1, key=0, duplicate put
+    {
+        EgRowCache c0;
+        c0.init(0, 210);
+        assert(c0.find(0) == nullptr && c0.put(0) == nullptr && c0.size() == 0);
+        EgRowCache c1;
+        c1.init(1, 16);
+        uint8_t* p0 = c1.put(0);
+        assert(p0 != nullptr);
+        std::memset(p0, 0x42, 16);
+        assert(c1.find(0) == p0 && p0[0] == 0x42 && c1.size() == 1);
+        assert(c1.put(0) == p0);
+        uint8_t* p1 = c1.put(99);
+        assert(p1 != nullptr && c1.size() == 1);
+        std::memset(p1, 0x77, 16);
+        assert(c1.find(0) == nullptr && c1.find(99) == p1 && p1[0] == 0x77);
+    }
+    // 2. Stress test flat open-addressed table + clock eviction + backward-shift delete against std::unordered_map oracle
+    {
+        constexpr size_t kCap = 2500, kBytes = 32;
+        EgRowCache cache;
+        cache.init(kCap, kBytes);
+        std::unordered_map<uint64_t, uint64_t> oracle;
+        std::vector<uint64_t> keys;
+        std::vector<uint8_t> ref;
+        uint32_t hand = 0;
+        std::mt19937_64 rng(20261225);
+        for (int step = 0; step < 60000; ++step) {
+            const uint64_t k = (rng() % 5000) * 8 + (rng() & 1);
+            if ((step & 1) == 0) {
+                const uint8_t* got = cache.find(k);
+                auto it = oracle.find(k);
+                if (it == oracle.end()) {
+                    assert(got == nullptr);
+                } else {
+                    assert(got != nullptr);
+                    uint64_t v = 0;
+                    std::memcpy(&v, got, 8);
+                    assert(v == (k ^ 0x5a5a5a5a5a5a5a5aull));
+                    ref[(size_t) it->second] = 1;
+                }
+            } else {
+                uint8_t* dst = cache.put(k);
+                assert(dst != nullptr);
+                const uint64_t tag = k ^ 0x5a5a5a5a5a5a5a5aull;
+                std::memcpy(dst, &tag, 8);
+                auto it = oracle.find(k);
+                if (it == oracle.end()) {
+                    if (keys.size() < kCap) {
+                        uint32_t s = (uint32_t) keys.size();
+                        keys.push_back(k);
+                        ref.push_back(0);
+                        oracle.emplace(k, s);
+                    } else {
+                        while (ref[hand]) {
+                            ref[hand] = 0;
+                            hand = (hand + 1) % (uint32_t) kCap;
+                        }
+                        uint32_t s = hand;
+                        hand = (hand + 1) % (uint32_t) kCap;
+                        oracle.erase(keys[s]);
+                        keys[s] = k;
+                        ref[s] = 0;
+                        oracle.emplace(k, s);
+                    }
+                }
+            }
+            assert(cache.size() == oracle.size());
+        }
+        // Final full verification of every live key
+        for (const auto& kv : oracle) {
+            const uint8_t* got = cache.find(kv.first);
+            assert(got != nullptr);
+            uint64_t v = 0;
+            std::memcpy(&v, got, 8);
+            assert(v == (kv.first ^ 0x5a5a5a5a5a5a5a5aull));
+        }
+    }
+    if (bench) {
+        constexpr size_t kCap = 200000, kBytes = 210, kOps = 2000000;
+        EgRowCache cache;
+        cache.init(kCap, kBytes);
+        std::vector<uint64_t> ks(kOps);
+        std::mt19937_64 rng(42);
+        for (size_t i = 0; i < kOps; ++i) ks[i] = (rng() % (kCap * 3 / 2)) * 8 + (i & 1);
+        uint8_t row[kBytes];
+        std::memset(row, 0x3c, sizeof row);
+        const auto t0 = std::chrono::steady_clock::now();
+        size_t hits = 0;
+        for (size_t i = 0; i < kOps; ++i) {
+            if (const uint8_t* p = cache.find(ks[i])) {
+                hits += p[0] == 0x3c;
+            } else if (uint8_t* dst = cache.put(ks[i])) {
+                std::memcpy(dst, row, kBytes);
+            }
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("EgRowCache bench: %zu ops (cap=%zu x %zu B), %.1f ms (%.1f ns/op, hits=%zu)\n",
+                    kOps, kCap, kBytes, ms, ms * 1e6 / (double) kOps, hits);
+    }
+}
+
+// n rows of the file into dst, row i from a hashed offset
+void fill(EgBatch& b, std::vector<uint8_t>& dst, int n, uint64_t salt) {
+    dst.assign((size_t) n * kRow, 0);
+    b.clear();
+    for (int i = 0; i < n; ++i) {
+        EgRead r;
+        r.file = 0;
+        r.off = ((uint64_t) i * 2654435761u + salt) % (data.size() - kRow);
+        r.n = kRow;
+        r.dst = dst.data() + (size_t) i * kRow;
+        b.reads.push_back(r);
+    }
+}
+bool same(const EgBatch& b) {
+    for (size_t i = 0; i < b.reads.size(); ++i)
+        if (!b.ok[i] || std::memcmp(b.reads[i].dst, data.data() + b.reads[i].off, kRow) != 0) return false;
+    return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+    test_row_cache(bench);
+    char name[] = "/tmp/maya-engram-reader-XXXXXX";
+    const int fd = mkstemp(name);
+    assert(fd >= 0);
+    close(fd);
+    data.resize(4 << 20);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = (uint8_t) ((i * 131) ^ (i >> 9));
+    {
+        std::ofstream f(name, std::ios::binary);
+        f.write((const char*) data.data(), (std::streamsize) data.size());
+    }
+    // one thread: a large batch read ahead, then a small one asked for - the small one is done first (it waits for at
+    // most the job the thread is on), the large one after it; both the file's bytes
+    {
+        EgReader rd;
+        rd.start({name}, 1);
+        auto ahead = std::make_unique<EgBatch>();
+        auto now = std::make_unique<EgBatch>();
+        std::vector<uint8_t> a, b;
+        fill(*ahead, a, 20000, 7);
+        fill(*now, b, 64, 99);
+        rd.submit(*ahead, true);
+        rd.submit(*now);
+        rd.wait(*now);
+        rd.wait(*ahead);
+        assert(same(*now) && same(*ahead));
+        assert(now->t1.load() <= ahead->t1.load());
+        rd.stop();
+    }
+    // several threads: batches read ahead alone (nothing else queued) are read at once; mixed ones all land
+    {
+        EgReader rd;
+        rd.start({name}, 4);
+        std::vector<std::unique_ptr<EgBatch>> bs;
+        std::vector<std::vector<uint8_t>> dst(6);
+        for (int i = 0; i < 6; ++i) {
+            bs.emplace_back(new EgBatch());
+            fill(*bs.back(), dst[(size_t) i], 3000 + 500 * i, (uint64_t) i * 1000003u);
+            rd.submit(*bs.back(), i % 2 == 0);
+        }
+        for (auto& b : bs) rd.wait(*b);
+        for (auto& b : bs) assert(same(*b));
+        auto alone = std::make_unique<EgBatch>();
+        std::vector<uint8_t> c;
+        fill(*alone, c, 5000, 12345);
+        rd.submit(*alone, true);
+        rd.wait(*alone);
+        assert(same(*alone));
+        auto none = std::make_unique<EgBatch>();   // (an empty batch: done at once, either queue)
+        rd.submit(*none, true);
+        rd.wait(*none);
+        rd.stop();
+    }
+    // kEgNext between the two: one thread held on a first batch, then low, next and now queued - done now, next, low
+    {
+        EgReader rd;
+        rd.start({name}, 1);
+        std::vector<std::unique_ptr<EgBatch>> bs;
+        std::vector<std::vector<uint8_t>> dst(4);
+        const int prio[4] = {maya::ds4::kEgNow, maya::ds4::kEgLow, maya::ds4::kEgNext, maya::ds4::kEgNow};
+        const int rows[4] = {20000, 256, 256, 256};
+        for (int i = 0; i < 4; ++i) {
+            bs.emplace_back(new EgBatch());
+            fill(*bs.back(), dst[(size_t) i], rows[i], (uint64_t) i * 77003u + 5);
+        }
+        for (int i = 0; i < 4; ++i) rd.submit(*bs[(size_t) i], prio[i]);
+        for (auto& b : bs) rd.wait(*b);
+        for (auto& b : bs) assert(same(*b));
+        assert(bs[3]->t1.load() <= bs[2]->t1.load() && bs[2]->t1.load() <= bs[1]->t1.load());
+        rd.stop();
+    }
+    // (TLLX_LIVE_eg_early=4) EgFlight: rounds of rows read ahead and windows that share them.  Every window row is the
+    // file's bytes, no row is read twice while on its way, a failed shared read is read again, a slot's rows leave the
+    // table when it is harvested
+    {
+        EgReader rd;
+        rd.start({name}, 4);
+        maya::ds4::EgFlight fly;
+        std::mt19937_64 rng(4242);
+        const size_t nrow = data.size() / kRow;
+        std::unordered_map<uint64_t, std::vector<uint8_t>> cache;
+        const auto harvest = [&](bool wait) {
+            fly.harvest(wait, [&](EgBatch& b) {
+                rd.wait(b);
+                for (size_t i = 0; i < b.reads.size(); ++i)
+                    if (b.ok[i] == 1) cache[b.reads[i].key].assign(b.reads[i].dst, b.reads[i].dst + kRow);
+            });
+        };
+        const auto read_of = [&](uint64_t key, bool bad) {
+            EgRead r;
+            r.file = bad ? 7 : 0;   // (7: no such file - the read fails)
+            r.key = key;
+            r.n = kRow;
+            r.off = key * kRow;
+            return r;
+        };
+        int64_t shares = 0, full = 0;
+        for (int round = 0; round < 3000; ++round) {
+            harvest(false);
+            if (cache.size() > 3000) cache.clear();
+            std::vector<uint64_t> want;
+            for (int k = 0; k < 40; ++k) want.push_back(rng() % std::min<size_t>(nrow, 6000));
+            for (int part = 0; part < 3; ++part) {   // (token 0, then the drafts' stages)
+                auto* f = fly.take();
+                if (f == nullptr) {
+                    ++full;
+                    continue;
+                }
+                std::unordered_set<uint64_t> mine;
+                for (int k = part * 10; k < part * 10 + 10; ++k)
+                    if (!cache.count(want[(size_t) k]) && fly.find(want[(size_t) k]) == nullptr && mine.insert(want[(size_t) k]).second)
+                        f->b.reads.push_back(read_of(want[(size_t) k], false));
+                if (f->b.reads.empty()) continue;
+                fly.enter(*f, kRow + 8, kRow);
+                rd.submit(f->b, part % 2 ? maya::ds4::kEgNext : maya::ds4::kEgNow);
+            }
+            EgBatch w;
+            std::vector<uint8_t> out(want.size() * kRow, 0xee);
+            for (size_t k = 0; k < want.size(); ++k) {
+                uint8_t* dst = out.data() + k * kRow;
+                if (cache.count(want[k])) std::memcpy(dst, cache[want[k]].data(), kRow);
+                else if (const auto* on = fly.find(want[k])) w.shared.push_back({on->first, on->second, dst, nullptr}), ++shares;
+                else {
+                    EgRead r = read_of(want[k], false);
+                    r.dst = dst;
+                    w.reads.push_back(r);
+                }
+            }
+            rd.submit(w);
+            rd.wait(w);
+            rd.take_shared(w, kRow, 0);
+            for (size_t k = 0; k < want.size(); ++k)
+                assert(std::memcmp(out.data() + k * kRow, data.data() + want[k] * kRow, kRow) == 0);
+        }
+        harvest(true);
+        assert(fly.empty() && shares > 1000);
+        // a failed read ahead whose file is there for the window's retry, and one that fails again (zeros)
+        auto* f = fly.take();
+        f->b.reads.push_back(read_of(11, true));
+        f->b.reads.push_back(read_of(12, true));
+        fly.enter(*f, kRow, kRow);
+        rd.submit(f->b);
+        rd.wait(f->b);
+        assert(f->b.ok[0] == 0 && f->b.ok[1] == 0);
+        f->b.reads[0].file = 0;
+        EgBatch w;
+        std::vector<uint8_t> out(2 * kRow, 0xee);
+        w.shared.push_back({&f->b, 0, out.data(), nullptr});
+        w.shared.push_back({&f->b, 1, out.data() + kRow, nullptr});
+        rd.take_shared(w, kRow, 0);
+        assert(std::memcmp(out.data(), data.data() + 11 * kRow, kRow) == 0);
+        for (uint32_t i = 0; i < kRow; ++i) assert(out[kRow + i] == 0);
+        harvest(true);
+        assert(fly.empty() && fly.find(11) == nullptr);
+        rd.stop();
+        std::printf("ds4_engram_reader_test: %lld rows shared in flight, %lld read-aheads without a slot\n",
+                    (long long) shares, (long long) full);
+    }
+    std::remove(name);
+    std::printf("ds4_engram_reader_test: all checks passed\n");
+    return 0;
+}
