@@ -4,9 +4,9 @@
 
 | | |
 |---|---|
-| Status | Draft 3, 30 December 2026. voltaseek is imported. None of DeepPeak's own work is implemented yet. |
+| Status | Draft 4, 30 December 2026. voltaseek is imported. None of DeepPeak's own work is implemented yet. |
 | Target | One machine: Penguin Relion XE1114GT, 2× Xeon Gold 6138, 2× Tesla V100-PCIE-16GB |
-| Model | DeepSeek-V4.1-Flash-1214 at Q3 (`UD-IQ3_XXS`), with Q2 (`UD-Q2_K_XL`) as the faster option. No IQ1 quants |
+| Model | DeepSeek-V4.1-Flash-1214 as `Maya-M`, a mix of Q2 and Q3 that is already on the server. No IQ1 quants |
 | Starting point | A fork of [voltaseek](https://github.com/luis-7654/voltaseek) at `46aea7bc`. MIT, except the Qwen4 engine, which DeepPeak does not use |
 
 Every number carries a label:
@@ -19,7 +19,7 @@ Every number carries a label:
 | **[T]** | Read on the target server, 30 December 2026 |
 | **[G]** | Goal: chosen by us |
 
-No speed in this document was measured on the target server. Only its memory layout, memory use and disks were read there.
+No speed in this document was measured on the target server. Only its hardware, memory use, disks and launch settings were read there.
 
 ## Contents
 
@@ -59,7 +59,9 @@ Appendices: [A: Sources](#appendix-a-sources) · [B: Terms](#appendix-b-terms) �
 4. **Build Forge.** It profiles the engine, finds the most expensive work, asks DeepSeek for a better kernel, then compiles, checks and times the result.
 5. **Ship only proven wins.** A separate judge that DeepSeek cannot modify decides what is correct. Each winner sits behind a switch that can be turned off while the engine runs.
 
-### 1.2 Three findings that shape the design
+### 1.2 Findings that shape the design
+
+**The first big gain is configuration, not kernels.** The server runs stock Project Maya with `--tp 1`, which gives each GPU different layers, so they mostly take turns [T]. voltaseek started the same way on the same GPUs at 20–23 tok/s. Splitting every layer across both GPUs (`--tp 2`), a smaller drafter, the `performance` governor and live tuning together gave 32 tok/s [S]. Its later engine work reached 96.9 tok/s at IQ1. **M1 therefore moves the server to the voltaseek fork with `--tp 2` before any kernel is written.**
 
 **Memory layout decides whether CPU kernels matter at all.** With six memory channels per socket, the main CPU kernels have about 1.5–1.9× of headroom. With three, the existing AVX2 code would already be faster than memory can feed it, and new one-token CPU kernels would gain almost nothing. **This server has all six channels per socket filled, at 2666 MT/s [T], so CPU kernels are worth writing.** See [5.2](#52-cpu-memory-floor).
 
@@ -77,16 +79,16 @@ Appendices: [A: Sources](#appendix-a-sources) · [B: Terms](#appendix-b-terms) �
 
 ### 2.2 Targets
 
-| Workload | voltaseek at IQ1, 26 Dec [S] | Floor at Q3 [G] | Goal at Q3 [G] | Stretch at Q3 [G] |
+| Workload | voltaseek at IQ1, 26 Dec [S] | Floor [G] | Goal [G] | Stretch [G] |
 |---|---:|---:|---:|---:|
-| Code, one user | 96.9 tok/s, 44.0 ms/round | 60 | 85 | 110 |
-| Reasoning, one user | 69.4 tok/s, 48.4 ms/round | 42 | 60 | 78 |
-| Two users, each | 46.0 tok/s, 65.7 ms/round | 28 | 40 | 52 |
-| Three users, each | 36.6 tok/s, 82.1 ms/round | 22 | 32 | 40 |
+| Code, one user | 96.9 tok/s, 44.0 ms/round | 65 | 95 | 120 |
+| Reasoning, one user | 69.4 tok/s, 48.4 ms/round | 45 | 68 | 85 |
+| Two users, each | 46.0 tok/s, 65.7 ms/round | 30 | 45 | 55 |
+| Three users, each | 36.6 tok/s, 82.1 ms/round | 24 | 36 | 44 |
 | Prefill, 13.3K new tokens | 2,004 tok/s | 1,300 | 1,800 | 2,400 |
 | First token, 380–820 new tokens | 1.28 s | 1.8 s | 1.2 s | 0.9 s |
 
-**These targets are provisional. M1 replaces them with measured ones.** voltaseek's figures use `UD-IQ1_M`, so they are not a like-for-like baseline. An average expert is 1.45× as large in `UD-Q2_K_XL` and 1.70× in `UD-IQ3_XXS`. Before counting this server's extra cores, the larger CPU lane alone would make a round about 9–13 % longer at Q2 and 14–20 % at Q3 [D]. Fewer experts also fit in VRAM, which costs more on top.
+**These targets are provisional. M1 replaces them with measured ones.** voltaseek's figures use `UD-IQ1_M`, so they are not a like-for-like baseline. An average expert is 1.23× as large in `Maya-M`. Before counting this server's extra cores, the larger CPU lane alone would make a round about 5–7 % longer [D]. Fewer experts also fit in VRAM, which costs more on top.
 
 ### 2.3 Quality limits
 
@@ -124,10 +126,12 @@ Every published result lists its quant, KL, top-token agreement and routing sett
 | Memory | 24× 16 GB DDR4 at 2666 MT/s, two DIMMs on each of 12 channels [T] | Full bandwidth, 128 GB/s per socket in theory |
 | Free memory | 372 GiB usable, 356 GiB available with `maya-ds4` running, no swap [T] | Q3 fits. Running out of memory still kills processes |
 | NUMA | 2 nodes | Weights and threads must stay on the same socket |
-| GPU | 2× Tesla V100-PCIE-16GB | Compute capability 7.0, FP16 tensor cores only |
+| GPU | 2× Tesla V100-PCIE-16GB, driver 580.196.11 [T] | Compute capability 7.0, FP16 tensor cores only |
+| GPU links | Both PCIe x16, one GPU per socket, joined only through the CPUs [T] | Better than voltaseek's x8 and x16. Each GPU's buffers belong on its own NUMA node |
 | OS disk | 970 EVO Plus 500 GB, btrfs, 456 GiB free [T] | Room for a Q3 download |
 | Data disk | 970 EVO Plus 500 GB, btrfs, 70 % used, 139 GiB free, mounted at `~/deepseek` [T] | **In use. Never format it** |
-| Engine | A `maya-ds4` process is already running [T] | Find out its build, model and settings before M1 |
+| Engine | Stock Project Maya, `Maya-M`, 262K context, `--tp 1`, DSpark on [T] | The "before" measurement for M1 |
+| voltaseek | Cloned in `~/deepseek/voltaseek`, not in use [T] | Can be built there |
 | OS | Ubuntu 26.04.1, kernel 7.0.0-56 | CUDA 12 builds need a container |
 
 ### 3.2 GPU limits
@@ -141,10 +145,8 @@ Every published result lists its quant, KL, top-token agreement and routing sett
 
 | Question | Why it matters | Default until probed |
 |---|---|---|
-| PCIe width and NUMA node of each GPU | All-reduce and expert upload time | x16, one GPU per socket |
 | GPU peer-to-peer support | All-reduce without a detour through host RAM | Not available |
-| Which model and build `maya-ds4` runs now | It may serve as the baseline, and its Engram tables could be reused | Unknown |
-| Contents of `~/deepseek` | Decides how much must be downloaded | Keep everything |
+| Speed of the current setup | It is the "before" figure | Measure it in M1 |
 | Real AVX-512 clocks under this workload | Choice between 256-bit and 512-bit code | The table above |
 
 ---
@@ -157,7 +159,8 @@ Every published result lists its quant, KL, top-token agreement and routing sett
 |---|---|---|
 | D1 | Fork voltaseek and keep its history | Same GPUs, same model, measured results and a live plugin loader. MIT, except the Qwen4 engine, which needs an attribution notice if shared (`engine/LICENSES.md`) |
 | D2 | Model: `DeepSeek-V4.1-Flash-1214` | The model voltaseek is tuned for |
-| D3 | Main quant: Unsloth `UD-IQ3_XXS`. Faster option: `UD-Q2_K_XL`. No IQ1 quants | Better answers, and Q3 fits with plenty of room |
+| D3 | Quant: `Maya-M`. No IQ1 quants | Already downloaded, a mix of Q2 and Q3, and only two expert formats to optimise |
+| D10 | Run with `--tp 2` | Both GPUs work on every layer, as in voltaseek |
 | D4 | CUDA 12.9.1, `sm_70`, `g++-13`, in a container | Last toolkit line with Volta |
 | D5 | CPU build: `-march=skylake-avx512 -mprefer-vector-width=256` | Lets 512-bit code be an explicit choice per kernel |
 | D6 | Bit-exact kernels first | They need no quality debate |
@@ -165,30 +168,25 @@ Every published result lists its quant, KL, top-token agreement and routing sett
 | D8 | Judge and benchmarks run as a different user from Forge | A model that can edit its tests will eventually pass them |
 | D9 | One change per candidate, off by default, switchable live | Wins can be attributed and undone |
 
-### 4.2 Which quant fits
+### 4.2 Quant
 
-Expert sizes were read from the GGUF headers [S]. "Total" is the engine's own figure for VRAM and RAM together, in `engine/docs/MODELS.md` [S]. The server has about 416 GB: 382 GB of available RAM (356 GiB [T]) and 34 GB of VRAM. "Left over" must cover context, buffers, Engram and a safety reserve [D].
+Sizes were read from the GGUF headers [S]. The server has about 416 GB: 382 GB of available RAM (356 GiB [T]) and 34 GB of VRAM. "Left over" must cover context, buffers, Engram and a safety reserve [D].
 
 | Quant | Experts | Total | Left over | Use |
 |---|---:|---:|---:|---|
-| `UD-Q2_K_XL` | 191 GB | 200 GB | 216 GB | Faster option |
-| **`UD-IQ3_XXS`** | **224 GB** | **234 GB** | **182 GB** | **Main profile: the fastest Q3** |
-| `UD-IQ3_S` | 253 GB | 263 GB | 153 GB | Higher quality, about 13 % more bytes per expert |
-| `UD-Q3_K_XL` | – | 283 GB | 133 GB | Highest-quality Q3, slowest |
+| **`Maya-M`** | **163 GB** | **172 GB** | **244 GB** | **Main profile, already on disk** |
+| `UD-Q2_K_XL` | 191 GB | 200 GB | 216 GB | – |
+| `UD-IQ3_XXS` | 224 GB | 234 GB | 182 GB | Quality option, 1.4× the bytes per expert |
+| `UD-IQ3_S` | 253 GB | 263 GB | 153 GB | Quality option, slower still |
 
-**At Q3 the Engram tables may fit in RAM too.** The IQ4_NL tables take about 111 GB, which leaves about 71 GB. The Q6_K tables take about 161 GB, which leaves only about 21 GB and is too tight for a server without swap.
+`Maya-M` uses two expert formats. **These are the CPU kernel targets:**
 
-Despite their names, both quants mix formats. **These are the CPU kernel targets:**
+| Part | Format | Size | Share of bytes | Share of weights |
+|---|---|---:|---:|---:|
+| Gate and up | IQ2_XXS (Q2) | 93.4 GB | 57 % | 67 % |
+| Down | IQ3_XXS (Q3) | 69.4 GB | 43 % | 33 % |
 
-| Format | `UD-Q2_K_XL` | `UD-IQ3_XXS` |
-|---|---:|---:|
-| IQ3_XXS | 86.7 GB, 45 % | 48.6 GB, 22 % |
-| IQ2_XXS | 33.9 GB, 18 % | 7.0 GB, 3 % |
-| IQ2_S | 29.0 GB, 15 % | 29.0 GB, 13 % |
-| IQ3_S | 19.5 GB, 10 % | 7.8 GB, 3 % |
-| MXFP4 | 16.8 GB, 9 % | 72.2 GB, 32 % |
-| IQ2_XS | 5.2 GB, 3 % | 5.2 GB, 2 % |
-| Q3_K | – | 54.5 GB, 24 % |
+Its dense weights are Q8_0 (8.7 GB) and its Engram tables Q6_K (161 GB). **The whole Engram table fits in RAM** and still leaves about 83 GB for context and reserve.
 
 A quant change is a lossy-class change ([13.1](#131-correctness-classes)) and needs its own speed and quality results.
 
@@ -248,7 +246,7 @@ The table assumes 80 % of theoretical bandwidth and 20 busy cores per socket [D]
 
 Consequences:
 
-- **Six channels:** write decode kernels. IQ3_XXS comes first, with a target of about 36 cycles per block at 1.9 GHz, or 44 at 2.3 GHz.
+- **Six channels:** write decode kernels. At 1.9 GHz the targets are about 25 cycles per block for IQ2_XXS and 36 for IQ3_XXS.
 - **This server has six channels at 2666 MT/s [T].** Use the first column. The probe still has to measure the real bandwidth.
 - **If there were only three channels:** stop work on one-token decode kernels. Favour more GPU experts and calls with several tokens, which read each block only once. Adding DIMMs would help more than any kernel.
 - **Memory matters more than it did at IQ1.** Q2 and Q3 have more bytes per weight and are often easier to decode, so memory limits them sooner.
@@ -258,7 +256,7 @@ Consequences:
 
 On 22 December the lane took 38.7 ms of a 71.9 ms round, and each lane millisecond went with 0.37–0.54 ms of round time [S]. That is a correlation, not a controlled test. Applied here [D]:
 
-These figures come from an IQ1 run and need repeating at Q2.
+These figures come from an IQ1 run and need repeating with `Maya-M`.
 
 | CPU lane speedup | Lane time saved | Round time saved | More tokens/s |
 |---:|---:|---:|---:|
@@ -439,8 +437,8 @@ The engine stays loaded throughout. voltaseek re-reads its live-switch file betw
 | 60–85 GB/s | Recompute floors, work only on slots with ≥ 1.2× headroom |
 | < 60 GB/s | Close one-token CPU slots, move effort to the GPU and placement |
 | A GPU link below x16 | Report it as a hardware fix to make before software work |
-| `available_gib` < 245 before loading | Refuse to load `UD-IQ3_XXS`, offer `UD-Q2_K_XL` and list the largest processes |
-| `available_gib` < 200 before loading | Refuse to load either |
+| `available_gib` < 190 before loading | Refuse to load `Maya-M` and list the largest processes |
+| `available_gib` < 340 before loading | Keep Engram on NVMe with a row cache |
 
 ---
 
@@ -450,19 +448,14 @@ The engine stays loaded throughout. voltaseek re-reads its live-switch file betw
 
 voltaseek picks kernels by CPU feature. On Skylake-SP that leaves gaps:
 
-| Format | Share at Q2 | Share at Q3 | Fast 512-bit path needs | On this CPU today |
-|---|---:|---:|---|---|
-| IQ3_XXS | 45 % | 22 % | VBMI. A version without it exists | AVX2, which was faster on a Xeon Gold 6152 |
-| IQ2_XXS | 18 % | 3 % | VNNI and VBMI | AVX2 |
-| IQ2_S | 15 % | 13 % | VNNI and VBMI | AVX2 |
-| IQ3_S | 10 % | 3 % | VBMI | AVX2 |
-| MXFP4 | 9 % | 32 % | F, BW | **Works in 512 bits** |
-| IQ2_XS | 3 % | 2 % | F, BW, VL, DQ, BMI2 | **Works in 512 bits** |
-| Q3_K | – | 24 % | F, BW | 512-bit code exists. Check that the DeepSeek lane uses it |
+| Format | Share of `Maya-M` | Fast 512-bit path needs | On this CPU today |
+|---|---:|---|---|
+| IQ2_XXS | 57 % | VNNI and VBMI | AVX2 |
+| IQ3_XXS | 43 % | VBMI. A version without it exists | AVX2, which was faster on a Xeon Gold 6152 |
 
-Shares are by stored bytes [S]. The real shares depend on which experts are used most, so the profile replaces them.
+Neither format has a good 512-bit path here, so **both are open work**. Shares are by stored bytes [S]. The profile replaces them with real use.
 
-At Q3, more than half of the bytes are in formats that already have usable 512-bit code. At Q2, most of the work is still open, and IQ3_XXS alone is almost half.
+The other formats matter only if the quant changes. MXFP4, IQ2_XS and Q3_K already have 512-bit code that this CPU can run. IQ2_S and IQ3_S do not.
 
 On the Xeon Gold 6152, a close relative, the 512-bit rows took one-token IQ2_XS from 2.32 to 3.62 GB/s per thread. For IQ3_XXS the AVX2 rows stayed ahead, 3.00 against 2.52 GB/s [S]. **AVX-512 has to be tested per format.**
 
@@ -477,7 +470,7 @@ Reasons a 512-bit version can lose:
 
 ### 8.2 Worked example: IQ2_XXS, one token
 
-This kernel covers 18 % of the bytes at Q2. It is also the template for IQ3_XXS, which stores its signs and scales the same way.
+**This is the top CPU priority:** it covers 57 % of `Maya-M`'s expert bytes and two thirds of its weights. It is also the template for IQ3_XXS, which stores its signs and scales the same way.
 
 **Starting point.** `iq_avx512_one.cpp` looks up the codebook in registers instead of memory. It uses one VBMI instruction, `vpmultishiftqb`, to spread eight 2-bit codes over eight bytes.
 
@@ -531,11 +524,11 @@ s    = (x >> 27) | 1;                                  // equals 2 * (x >> 28) +
 | ID | Kernel | Idea | Main risk |
 |---|---|---|---|
 | C-01 | All | Add the `skx512` tier: F, BW, VL and DQ without VNNI or VBMI | Wrong dispatch on other CPUs |
-| C-02 | IQ2_XXS, 1 token | Finish [8.2](#82-worked-example-iq2_xxs-one-token) | Shuffle port |
-| **C-03** | **IQ3_XXS, 1 token. Top priority: the largest format without good 512-bit code at both Q2 and Q3** | Reuse C-02's sign and scale decoder. Codebook bytes take only 8 values, so hold them as 3-bit codes in registers. Always test a 256-bit version | The existing 512-bit version lost to AVX2 |
-| C-04 | IQ3_S, 1 token | Load the plain sign bytes straight into masks, new codebook lookup | 512 codebook entries |
-| C-05 | IQ2_S, 1 token | Load the plain sign bytes straight into masks, new codebook lookup | 1,024 codebook entries |
-| C-06 | IQ2_XS | Tune the existing 512-bit rows | Small gain |
+| **C-02** | **IQ2_XXS, 1 token. First priority** | Finish [8.2](#82-worked-example-iq2_xxs-one-token) | Shuffle port |
+| **C-03** | **IQ3_XXS, 1 token. Second priority** | Reuse C-02's sign and scale decoder. Codebook bytes take only 8 values, so hold them as 3-bit codes in registers. Always test a 256-bit version | The existing 512-bit version lost to AVX2 |
+| C-04 | IQ3_S, 1 token. Not used by `Maya-M` | Load the plain sign bytes straight into masks, new codebook lookup | 512 codebook entries |
+| C-05 | IQ2_S, 1 token. Not used by `Maya-M` | Load the plain sign bytes straight into masks, new codebook lookup | 1,024 codebook entries |
+| C-06 | IQ2_XS. Not used by `Maya-M` | Tune the existing 512-bit rows | Small gain |
 | C-07 | All, 2–8 tokens | Decode a block once and apply it to every token | Running out of registers at 5 or more |
 | C-08 | Gate and up | Compute both in one pass over the activations | More streams for the prefetcher |
 | C-09 | Activation quantiser | 512-bit Q8_K. AVX2 already cut it from 7.9 to 1.7 µs [S] | Little time left to save |
@@ -543,8 +536,8 @@ s    = (x >> 27) | 1;                                  // equals 2 * (x >> 28) +
 | C-11 | Thread pool | One pool per socket, spin then sleep, no shared cache lines | Tail latency |
 | C-12 | Placement | Split each expert by rows across sockets with local weights | Uneven load |
 | C-13 | Pages | 2 MiB and 1 GiB pages for expert weights | Needs memory reserved at boot |
-| C-14 | MXFP4 | Tune the existing 512-bit rows. Largest format at Q3 | Memory is probably the limit already |
-| C-15 | Q3_K | Use the existing 512-bit rows in the DeepSeek lane, then tune them. Q3 only | May only help calls with several tokens |
+| C-14 | MXFP4. Not used by `Maya-M` | Tune the existing 512-bit rows | Memory is probably the limit already |
+| C-15 | Q3_K. Not used by `Maya-M` | Use the existing 512-bit rows in the DeepSeek lane, then tune them | May only help calls with several tokens |
 
 **Missing VNNI is a small loss here.** `vpdpbusd` replaces three instructions. The IQ2 and IQ3 formats already multiply each sub-block by a scale, and `vpmaddwd` does that together with the widening. `vpmaddubsw` cannot overflow: the largest codebook value is 43 for IQ2 and 62 for IQ3, so a pair reaches at most 62 × 127 × 2 = 15,748, well below 32,767 [D].
 
@@ -576,14 +569,14 @@ Gains are voltaseek's estimates at IQ1 for an 84 ms step on 19 December [S]. The
 | G-03 | Combine | Merge wait, combine and post step | part of 4–8 ms | Engine patch |
 | G-04 | VRAM experts | Fewer integer instructions in gate and up | 1.5–3 ms | Plugin |
 | G-05 | VRAM experts | Store IQ3_XXS and IQ2 experts as bit planes | to measure (2–4 ms was estimated for IQ1) | Engine patch |
-| G-06 | Dense Q6_K | Better memory layout and lane use | 1.5–5 ms | Plugin |
+| G-06 | Dense weights | Better memory layout and lane use. voltaseek tuned Q6_K, `Maya-M` uses Q8_0, so its Q6_K plugin slot does not apply | to measure | Engine patch |
 | G-07 | All-reduce | Buffers on the right NUMA node, tuned piece size | 0.3–1.3 ms | Engine patch |
 | G-08 | All-reduce | Direct GPU-to-GPU copies, if the probe finds support | to measure | Engine patch |
 | G-09 | Streams | Overlap attention of one half-batch with experts of the other | 2–6 ms | Engine patch |
 | G-10 | Prefill | Tensor-core kernels for the larger prompt sets | to measure | Plugin |
 | G-11 | Drafter | Cheaper DSpark steps | to measure | Plugin |
 
-voltaseek's GPU 0 sits in an x8 slot. If both links are x16 here, part of the all-reduce gain comes with the hardware.
+voltaseek's GPU 0 sits in an x8 slot. Both links are x16 here [T], so part of the all-reduce gain comes with the hardware.
 
 ### 9.3 Persistent layer kernel
 
@@ -599,12 +592,12 @@ The largest change. One kernel would run a whole half-layer without returning to
 
 | ID | Change | Why | Class |
 |---|---|---|---|
-| S-01 | Engram tables in RAM if they fit, else on the NVMe without the OS | One disk stall cut voltaseek's three-user speed from 36.6 to 33.6 tok/s [S] | Exact |
-| S-02 | If the tables stay on NVMe: a large row cache, 60 GB or more | About 182 GB is left over at Q3 | Exact |
+| S-01 | Whole Engram table in RAM (161 GB) | One disk stall cut voltaseek's three-user speed from 36.6 to 33.6 tok/s [S] | Exact |
+| S-02 | If not all of it fits after all: a row cache of 60 GB or more | Same effect for the rows used most | Exact |
 | S-03 | Compute cache misses on the CPU, upload in the background | Uploading an expert takes roughly 10–15× as long as computing it here [D] | Exact |
 | S-04 | Choose VRAM experts by measured cost, not only by use count | Formats differ in CPU time per expert | Exact |
 | S-05 | Less aggressive routing shortcuts | Two settings lower KL from 0.082 to 0.064 for about 8 % longer rounds [S] | Quality gain |
-| S-06 | Test `UD-IQ3_S` | Better answers for about 13 % more bytes per expert | Lossy class |
+| S-06 | Test `UD-IQ3_XXS` | Better answers for about 1.4× the bytes per expert | Lossy class |
 | S-07 | Raise `DS4_COPY_REFILL_MB` above 8,192 | voltaseek once refused to restart after many expert exchanges (B13) | Reliability |
 | S-08 | `performance` governor, no automatic NUMA balancing | Stable timing | Exact |
 | S-09 | Engine CPUs isolated from other services | On voltaseek's box this cut the lane from 40.0 to 35.9 ms [S] | Exact |
@@ -1030,12 +1023,12 @@ CREATE TABLE lesson (
 ```toml
 [model]
 name = "DeepSeek-V4.1-Flash-1214"
-quant = "UD-IQ3_XXS"          # faster option: "UD-Q2_K_XL"
-pack_dir = "/data/deeppeak/pack"
-engram_dir = "/data/deeppeak/engram"
+quant = "Maya-M"
+pack_dir = "~/deepseek/models/DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-M/maya-ds4"
 
 [engine]
 gpus = [0, 1]
+tensor_parallel = 2
 lane_threads_per_socket = 18
 reserved_cores_per_socket = 2
 max_context = 262144
@@ -1081,7 +1074,7 @@ Each milestone ends when its exit test passes. The order matters more than the d
 | | Milestone | Exit test |
 |---|---|---|
 | **M0** | Probe | `hw.json` complete, floors recomputed, memory question answered |
-| **M1** | Baseline | Fork builds for `sm_70` and Skylake, `UD-IQ3_XXS` answers correctly, speed and KL measured with [14](#14-benchmark-protocol), GPU trace repeated, targets in [2.2](#22-targets) replaced |
+| **M1** | Baseline | Current setup measured first. Fork builds for `sm_70` and Skylake and runs `Maya-M` with `--tp 2`, speed and KL measured with [14](#14-benchmark-protocol), GPU trace repeated, targets in [2.2](#22-targets) replaced |
 | **M2** | Judge | Rejects every broken kernel, accepts every current kernel, runs as its own user |
 | **M3** | First hand-written kernel | C-01 and C-02 pass the judge and reach T-5, or are rejected with a measured reason |
 | **M4** | CPU plugins | A kernel is swapped live under load with no wrong result |
@@ -1089,7 +1082,7 @@ Each milestone ends when its exit test passes. The order matters more than the d
 | **M6** | Forge, GPU | GPU plugin slots run through the same loop |
 | **M7** | Engine patches | G-01 to G-03 measured, all-reduce tuned |
 | **M8** | Continuous operation | Runs in idle time for two weeks with no user-visible fault |
-| **M9** | Second profile | `UD-Q2_K_XL` or `UD-IQ3_S`, published next to the main profile |
+| **M9** | Second profile | `UD-IQ3_XXS`, published next to the main profile |
 
 **Check after M1:** if the profile does not match [5.4](#54-where-gpu-time-goes), reorder the backlog before writing kernels.
 
@@ -1103,7 +1096,7 @@ Each milestone ends when its exit test passes. The order matters more than the d
 | 2 | Write `deeppeak probe` | – | JSON matches [7.3](#73-output) |
 | 3 | Run the probe on the target and record DIMMs and PCIe | 2 | Decisions filled in |
 | 4 | Container build with CUDA 12.9.1 for `sm_70` | 1 | `maya-ds4 --version` works |
-| 5 | Check `~/deepseek` first, then download and pack what is missing of `UD-IQ3_XXS` (`deepseek-1214-ud-iq3_xxs`, 395 GB with the Engram tables) | 4 | Checksums match |
+| 5 | Measure the current setup, then run the fork on the existing `Maya-M` pack, first with `--tp 1`, then `--tp 2` | 4 | Three speeds recorded with the same prompts |
 | 6 | Start script with NUMA, threads and memory limit | 3, 5 | A prompt is answered |
 | 7 | Fixed prompt set and `bench/plans` | 6 | A-versus-A within 1 % |
 | 8 | Baseline report with KL | 7 | `docs/RESULTS.md` has its first row |
@@ -1121,7 +1114,7 @@ Each milestone ends when its exit test passes. The order matters more than the d
 | 20 | Detectors X-01 to X-09 | 8, 14 | Finds C-02 without being told |
 | 21 | IQ3_XXS kernel (C-03) | 13 | T-3 result recorded |
 | 22 | First Forge campaign on one slot | 16–20 | M5 exit test |
-| 23 | Engram in RAM or on the data disk (S-01) | 3 | No round waits over 100 ms for disk |
+| 23 | Engram in RAM (S-01) | 3 | No round waits over 100 ms for disk |
 | 24 | Canary checks and rollback | 16 | Injected fault rolls back |
 
 ---
@@ -1133,7 +1126,7 @@ Each milestone ends when its exit test passes. The order matters more than the d
 | Real memory bandwidth is well below theory | Low | CPU kernels gain less | Measure it before writing kernels |
 | AVX-512 clock drop cancels the gain | High for some formats | Wasted work | Always test a 256-bit variant |
 | DeepSeek writes plausible but wrong kernels | High | Wrong answers | Judge, canary, exact class only |
-| The Q3 model is too weak to write good kernels | Medium | Slow progress | Smaller steps, more tools, a larger quant for THINK phases |
+| `Maya-M` is too weak to write good kernels | Medium | Slow progress | Smaller steps, more tools, a larger quant for THINK phases |
 | Benchmark noise creates false wins | High | Regressions | Fresh prompts, A-versus-A runs |
 | Kernel hangs the GPU | Medium | Service outage | Separate process, timeout, stop on Xid |
 | Out of memory without swap | Medium | Engine killed | Memory limit, refuse to start below the reserve |
@@ -1145,9 +1138,9 @@ Each milestone ends when its exit test passes. The order matters more than the d
 
 ## 21. Open questions
 
-1. Which build, model and settings does the running `maya-ds4` use?
-2. What is in `~/deepseek`, and which files must stay?
-3. May the running engine be stopped for tests, and when?
+1. How fast is the current setup?
+2. When may the running engine be stopped for tests?
+3. Is `Maya-M`'s quality good enough, or is a full Q3 worth the lost speed?
 4. Is speed or answer quality more important once both beat the baseline?
 5. How many people use the server at once, and when is it idle?
 6. Should DeepPeak stay private? If it becomes public, voltaseek's licence and notices must stay in place.
@@ -1158,8 +1151,8 @@ Each milestone ends when its exit test passes. The order matters more than the d
 
 | Topic | Source |
 |---|---|
-| Base engine, speed, bugs, GPU trace, CPU rows | [voltaseek](https://github.com/luis-7654/voltaseek) at `46aea7bc`: `docs/PRODUCTION.md`, `BUGS.md`, `V100-GUIDE.md`, `CEILING.md`, `WINDOW.md`, `data/2026-12-26-production`, `data/2026-12-23-cpu-rows`, `data/2026-12-19-gpu-trace` |
-| Quant sizes | Headers of [unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF), read 30 December 2026 |
+| Base engine, speed, bugs, GPU trace, CPU rows | [voltaseek](https://github.com/luis-7654/voltaseek) at `46aea7bc`: `docs/PRODUCTION.md`, `BUGS.md`, `V100-GUIDE.md`, `CEILING.md`, `WINDOW.md`, `HISTORY.md`, `data/2026-12-26-production`, `data/2026-12-23-cpu-rows`, `data/2026-12-19-gpu-trace` |
+| Quant sizes | Headers of [Maya-M](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF) and [unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF), read 30 December 2026 |
 | Same CPU with KTransformers | [Benchmark notes](https://gist.github.com/RockmSockmJesus/30a195ccd9b62e981ec2676a99a57b7e) |
 | Xeon Gold 6138 clocks | [Intel Community thread](https://community.intel.com/t5/Software-Tuning-Performance/Unexpected-power-vs-cores-profile-for-MKL-kernels-on-modern-Xeon/m-p/1133869) |
 | Skylake-SP memory | [NASA HECC](https://www.nas.nasa.gov/hecc/support/kb/skylake-processors_550.html) |
