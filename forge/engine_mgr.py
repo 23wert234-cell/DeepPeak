@@ -21,9 +21,9 @@ from .config import DeepPeakConfig
 
 FATAL_LOG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("CUDA error", re.compile(r"CUDA error|cudaError|illegal memory access|device-side assert", re.I)),
-    ("Illegal instruction / crash", re.compile(r"Illegal instruction|SIGILL|SIGSEGV|Segmentation fault|Aborted", re.I)),
+    ("Illegal instruction / crash", re.compile(r"Illegal instruction|\bSIGILL\b|\bSIGSEGV\b|\bSIGABRT\b|Segmentation fault|Aborted \(core dumped\)", re.I)),
     ("Engine watchdog fault", re.compile(r"no progress for \d+ s during a request|a GPU's state is unknown", re.I)),
-    ("Out of memory", re.compile(r"out of memory|std::bad_alloc|OOM", re.I)),
+    ("Out of memory", re.compile(r"\bout of memory\b|std::bad_alloc|\bOOM\b", re.I)),
     ("NaN/Inf detected", re.compile(r"\bnan\b.*\blogit|\binf\b.*\blogit|non-finite logits", re.I)),
 )
 
@@ -368,13 +368,19 @@ class EngineManager:
         for label, pat in FATAL_LOG_PATTERNS:
             m = pat.search(log_text)
             if m:
-                reasons.append(f"Fatal log pattern ({label}): {m.group(0)}")
+                ls = log_text.rfind("\n", 0, m.start()) + 1
+                le = log_text.find("\n", m.end())
+                line = log_text[ls : len(log_text) if le < 0 else le].strip()
+                reasons.append(f"Fatal log pattern ({label}): {line[:200]}")
 
         if self.cfg.checks.fail_on_fallback_log:
             for label, pat in FALLBACK_LOG_PATTERNS:
                 m = pat.search(log_text)
                 if m:
-                    reasons.append(f"Kernel fallback detected ({label}): {m.group(0)}")
+                    ls = log_text.rfind("\n", 0, m.start()) + 1
+                    le = log_text.find("\n", m.end())
+                    line = log_text[ls : len(log_text) if le < 0 else le].strip()
+                    reasons.append(f"Kernel fallback detected ({label}): {line[:200]}")
 
         if self.cfg.checks.check_dmesg_xid:
             xids = read_dmesg_xids()
