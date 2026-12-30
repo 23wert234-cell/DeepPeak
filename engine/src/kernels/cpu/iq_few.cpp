@@ -180,9 +180,11 @@ FEW_ATTR void iq2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* 
         __m256 acc[NT];
         for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
         const char* next = (const char*) x + (r + 2 < r1 ? 2 * rb : 0);
-        for (int i = 0; i < nb; ++i, next += sizeof(B)) {
+        const char* ahead = (const char*) x + 4 * sizeof(B);
+        for (int i = 0; i < nb; ++i, next += sizeof(B), ahead += sizeof(B)) {
             _mm_prefetch(next, _MM_HINT_T0);
             if constexpr (sizeof(B) > 64) _mm_prefetch(next + sizeof(B) - 1, _MM_HINT_T0);   // (blocks past a line's 64 bytes: covers IQ2_XXS 66 B too)
+            if (ahead < (const char*) x + (size_t) nb * sizeof(B)) _mm_prefetch(ahead, _MM_HINT_T0);
             const __m256i sg = load(signs[i]), Z = load(scales[i]);
             __m256i sum[NT];
             for (int t = 0; t < NT; ++t) sum[t] = _mm256_setzero_si256();
