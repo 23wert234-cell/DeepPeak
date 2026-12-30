@@ -37,7 +37,7 @@ class EngineConfig:
     parallel: int = 1
     dspark: str = "on"
     layer_split: str = "auto"
-    reserve_mib: int = 256
+    reserve_mib: int = 1024
     python: str = ""
     server_cmd_override: list[str] = field(default_factory=list)
     startup_timeout_s: int = 420
@@ -235,7 +235,7 @@ def load_config(config_path: str | Path | None = None, repo_root: str | Path | N
             parallel=int(e.get("parallel", 1)),
             dspark=str(e.get("dspark", "on")),
             layer_split=str(e.get("layer_split", "auto")),
-            reserve_mib=int(e.get("reserve_mib", 256)),
+            reserve_mib=int(e.get("reserve_mib", 1024)),
             python=str(e.get("python", "")),
             server_cmd_override=[str(x) for x in e.get("server_cmd_override", [])],
             startup_timeout_s=int(e.get("startup_timeout_s", 420)),

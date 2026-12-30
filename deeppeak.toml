@@ -19,7 +19,7 @@ max_context = 262144
 parallel = 1
 dspark = "on"
 layer_split = "auto"
-reserve_mib = 256
+reserve_mib = 1024
 # Leave empty to auto-detect ~/deepseek/maya/.venv/bin/python or current python3
 python = ""
 # Optional custom server command override (leave empty to use engine/serve/server.py --engine maya)
@@ -31,6 +31,7 @@ min_free_ram_gib = 16
 # Extra environment variables passed to maya-ds4 via engine/serve/server.py
 [engine.env]
 DS4_SOLO_STATS = "1"
+MAYA_VRAM_LATE_MB = "0"
 MAYA_UPDATE_CHECK = "0"
 MAYA_SAVINGS_PATH = "off"
 MAYA_WEB_UI = "0"
