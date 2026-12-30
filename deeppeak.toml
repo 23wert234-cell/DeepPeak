@@ -1,0 +1,120 @@
+# DeepPeak configuration for lolpro11@deeppeak
+# Target: Penguin Relion XE1114GT (2x Xeon Gold 6138 Skylake-SP, 2x Tesla V100-PCIE-16GB sm_70)
+
+[model]
+name = "DeepSeek-V4.1-Flash-1214"
+quant = "Maya-M"
+pack_dir = "~/deepseek/models/DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-M/maya-ds4"
+# Optional refusal direction file (leave empty "" to omit --ablate)
+ablate_path = "~/deepseek/models/refusal-directions/DeepSeek-V4.1-Flash-1214-refusal-direction.gguf"
+ablate_default = "off"
+
+[engine]
+host = "127.0.0.1"
+port = 8080
+gpus = [0, 1]
+tensor_parallel = 2
+cpu_threads = 36
+max_context = 262144
+parallel = 1
+dspark = "on"
+layer_split = "auto"
+reserve_mib = 256
+# Leave empty to auto-detect ~/deepseek/maya/.venv/bin/python or current python3
+python = ""
+# Optional custom server command override (leave empty to use engine/serve/server.py --engine maya)
+server_cmd_override = []
+startup_timeout_s = 420
+shutdown_timeout_s = 30
+health_poll_s = 2.0
+min_free_ram_gib = 16
+# Extra environment variables passed to maya-ds4 via engine/serve/server.py
+[engine.env]
+DS4_SOLO_STATS = "1"
+MAYA_UPDATE_CHECK = "0"
+MAYA_SAVINGS_PATH = "off"
+MAYA_WEB_UI = "0"
+
+[build]
+# "auto" prefers ~/deepseek/toolchain/env/bin or host CUDA 12, then falls back to Docker
+mode = "auto"
+build_dir = "build"
+toolchain_bin = "~/deepseek/toolchain/env/bin"
+llama_cpp_dir = "~/deepseek/maya/third_party/llama.cpp"
+docker_image = "nvidia/cuda:12.9.1-devel-ubuntu24.04"
+cuda_arch = "70"
+cxx = "g++-13"
+cpu_flags = ["-march=skylake-avx512", "-mprefer-vector-width=256"]
+jobs = 0
+build_timeout_s = 1200
+# Optional custom build command override (receives target names appended; empty = scripts/build_deeppeak.sh)
+build_cmd_override = []
+
+[git]
+remote = "origin"
+work_branch = "forge/auto"
+main_branch = "main"
+push_attempts = true
+push_reverts = true
+promote_to_main = true
+
+[author]
+# Local DeepSeek served by maya-ds4 itself; reverted & restarted first if a candidate breaks it
+base_url = "http://127.0.0.1:8080/v1"
+api_key = ""
+model = "DeepSeek-V4.1-Flash-1214"
+temperature = 0.25
+fix_temperature = 0.15
+max_tokens = 8192
+timeout_s = 600
+# Optional reasoning effort ("low", "medium", "high", "none", or "" to omit)
+reasoning_effort = "medium"
+
+[loop]
+# 0 = keep looping indefinitely until stopped; set > 0 for a bounded campaign
+max_iterations = 0
+# Maximum consecutive fix attempts on one failure before moving to the next slot
+max_fix_attempts = 4
+# Pause between iterations (seconds)
+cooldown_s = 2.0
+# Stop GPU work automatically if a kernel triggers an NVIDIA Xid error
+stop_gpu_on_xid = true
+# Ordered backlog of optimization slots for Maya-M on 2x Xeon 6138 + 2x V100
+slots = [
+  "cpu.iq2_xxs.one",
+  "cpu.iq3_xxs.rows",
+  "cpu.q8k.quant",
+  "cpu.iq2_xxs.multi",
+  "gpu.iq.v100",
+  "gpu.kernels.v100",
+]
+
+[checks]
+run_static_safety = true
+run_isa_check = true
+run_unit_tests = true
+unit_test_timeout_s = 180
+check_dmesg_xid = true
+fail_on_fallback_log = true
+# "exact" requires 100% identical greedy tokens; "numeric" allows small logprob/TV drift
+parity_mode = "exact"
+max_dlogprob = 0.05
+max_mean_tv = 0.005
+min_common_prefix_ratio = 1.0
+max_repetition_ratio = 0.35
+
+[bench]
+warmup_requests = 1
+rounds = 2
+confirm_rounds = 2
+# Minimum improvement in primary latency metric (ms/round, or decode ms/tok) to accept & promote
+min_speedup_pct = 1.0
+max_ttft_regression_pct = 15.0
+max_tps_regression_pct = 2.0
+request_timeout_s = 600
+max_tokens_code = 320
+max_tokens_reasoning = 256
+
+[paths]
+state_dir = ".deeppeak"
+results_md = "docs/RESULTS.md"

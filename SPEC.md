@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| Status | Draft 4, 30 December 2026. voltaseek is imported. None of DeepPeak's own work is implemented yet. |
+| Status | Draft 5, 30 December 2026. voltaseek is imported and the autonomous Forge loop (`forge/`, `scripts/`, `./deeppeak`) is implemented, ready to run on the target server. |
 | Target | One machine: Penguin Relion XE1114GT, 2× Xeon Gold 6138, 2× Tesla V100-PCIE-16GB |
 | Model | DeepSeek-V4.1-Flash-1214 as `Maya-M`, a mix of Q2 and Q3 that is already on the server. No IQ1 quants |
 | Starting point | A fork of [voltaseek](https://github.com/luis-7654/voltaseek) at `46aea7bc`. MIT, except the Qwen4 engine, which DeepPeak does not use |
@@ -56,8 +56,8 @@ Appendices: [A: Sources](#appendix-a-sources) · [B: Terms](#appendix-b-terms) �
 1. **Probe the server.** Memory channels, PCIe links and clocks decide which kernels are worth writing.
 2. **Fork voltaseek.** It already runs this model on the same two GPUs, at 96.9 tok/s for code with a smaller IQ1 quant [S]. Starting from nothing would spend months getting back to that point.
 3. **Port the CPU kernels to Skylake-SP.** voltaseek's CPUs only have AVX2. Its AVX-512 kernels need instructions these Xeons lack, so AVX-512 would sit mostly unused.
-4. **Build Forge.** It profiles the engine, finds the most expensive work, asks DeepSeek for a better kernel, then compiles, checks and times the result.
-5. **Ship only proven wins.** A separate judge that DeepSeek cannot modify decides what is correct. Each winner sits behind a switch that can be turned off while the engine runs.
+4. **Build Forge.** It picks the next high-value kernel slot, asks local DeepSeek for a better kernel, compiles and checks it against bit-exact unit tests and ISA rules, pushes the attempt to `forge/auto`, restarts `maya-ds4`, checks for side effects and speed, promotes verified wins to `main` and advances to the next loop — or reverts, restores the last known-good binary, restarts the healthy engine, and loops to fix the failure.
+5. **Ship only proven wins.** Separate unit tests, ISA verification, greedy parity checks and speed benchmarks that DeepSeek cannot modify decide what passes. `main` only ever advances on verified wins; every failed or slower attempt is reverted cleanly on `forge/auto`.
 
 ### 1.2 Findings that shape the design
 
@@ -376,7 +376,7 @@ Generating, compiling and timing disturb each other, so they run in separate pha
 
 A user request ends THINK after the current step and cancels MEASURE. A cancelled benchmark is discarded, not saved as a short run.
 
-The engine stays loaded throughout. voltaseek re-reads its live-switch file between requests, and a GPU plugin can be loaded the same way, so most tests need no restart.
+During an autonomous campaign (`./deeppeak run`), Forge manages `maya-ds4` directly through `engine/serve/server.py` with `--tp 2`. Before restarting into any candidate binary, Forge compiles and runs standalone ISA and bit-exact unit tests while the existing engine stays up, backs up the last known-good binary (`.deeppeak/maya-ds4.good`), commits and pushes the candidate to `forge/auto`, and then performs a clean restart to verify live parity and speed. If anything fails after restart, Forge immediately reverts the commit on `forge/auto`, restores `.deeppeak/maya-ds4.good`, and restarts the healthy engine before asking local DeepSeek to fix the issue.
 
 ---
 
@@ -696,24 +696,22 @@ G-01 to G-03 change the call sequence, so they cannot be plugins. They are **eng
 
 ```mermaid
 stateDiagram-v2
-  [*] --> Profiled
-  Profiled --> Hypothesis: miner finds a gap
-  Hypothesis --> Draft: author writes code
-  Draft --> Built: compiles, static checks pass
-  Draft --> Repair: compile error
-  Repair --> Draft: at most 3 tries
-  Built --> Judged: all correctness gates pass
-  Built --> Rejected: any gate fails
-  Judged --> Timed: microbenchmark
-  Timed --> Replayed: at least 3 percent faster
-  Timed --> Rejected: slower or unclear
-  Replayed --> EngineAB: lane or step is faster
-  EngineAB --> Confirmed: repeated on fresh prompts
-  Confirmed --> Canary
-  Canary --> Live: no mismatches
-  Canary --> Rejected: any mismatch
-  Rejected --> [*]: lesson saved
-  Live --> [*]
+  [*] --> SlotPicked
+  SlotPicked --> Draft: local DeepSeek writes kernel
+  Draft --> Built: allowlist + build + ISA + unit tests pass
+  Draft --> FixLoop: compile, ISA or unit test fails (working tree restored)
+  Built --> Pushed: commit & push to forge/auto
+  Pushed --> Restarted: swap candidate binary & restart maya-ds4
+  Restarted --> SideEffectCheck: /health OK, no crash or Xid
+  Restarted --> Rollback: startup fail, crash or Xid
+  SideEffectCheck --> SpeedCheck: greedy parity & sanity pass
+  SideEffectCheck --> Rollback: parity drift, NaN or log fault
+  SpeedCheck --> Promoted: faster & confirmed (update baseline, push to main)
+  SpeedCheck --> Rollback: slower or within noise
+  Rollback --> FixLoop: git revert + push on forge/auto, restore good binary & restart
+  FixLoop --> Draft: feed diagnostics back to DeepSeek (up to max_fix_attempts)
+  FixLoop --> SlotPicked: fix budget spent, save lesson & move on
+  Promoted --> SlotPicked: keep working toward next loop
 ```
 
 ### 12.2 Miner: how it looks for improvements
@@ -847,9 +845,9 @@ NoNewPrivileges=yes  PrivateTmp=yes  MemoryMax=16G  TasksMax=256
 RuntimeMaxSec=300   SystemCallFilter=@system-service
 ```
 
-- GPU tests run in their own process and are killed on timeout. The harness then checks the kernel log for Xid errors and runs a known-good kernel before continuing.
-- After any Xid error, Forge stops all GPU work until a person clears it.
-- Forge has no push credentials.
+- GPU tests run in their own process and are killed on timeout. The harness then checks the kernel log for Xid errors and restores the known-good binary before continuing.
+- After any Xid error, Forge reverts immediately and records the fault before continuing or stopping GPU work.
+- Forge pushes candidate attempts and reverts only to its dedicated branch (`forge/auto`), and promotes to `main` only after every correctness, side-effect and speed gate passes. DeepSeek itself has no shell or git access and can only propose edits to the active slot's allowlisted source files.
 
 ---
 
@@ -938,18 +936,21 @@ Commit, plugin hash, quant, routing settings, KL, probe file, clocks, power, pro
 
 ## 15. Promotion and rollback
 
-1. **Confirmed.** T-6 passed. The promoter commits source, card and results to a local branch.
-2. **Canary.** Enabled with a live switch. One in 1,000 CPU calls is computed again with the reference and compared bit for bit.
-3. **Live.** After 100,000 checked calls or 24 hours of use without a mismatch, whichever comes later. Checking continues at one in 100,000.
-4. **Default.** A person merges it. Then it becomes the control for the next round.
+1. **Pre-restart verification.** Every draft must edit only allowlisted files for the active slot, compile cleanly into a staging binary, pass the Skylake-SP ISA disassembly check, and pass the slot's bit-exact unit tests before anything is pushed or restarted.
+2. **Branch push & live test (`forge/auto`).** Compiling, unit-tested candidates are committed and pushed to `forge/auto`, swapped into `build/maya-ds4`, and restarted under `engine/serve/server.py` (`--tp 2`).
+3. **Side-effect gate.** The restarted engine must start cleanly, report no fatal/CUDA/Xid/fallback log faults, stay within the RAM reserve, and pass the deterministic greedy parity & output-sanity suite against `.deeppeak/baseline_parity.json`.
+4. **Speed gate & promotion to `main`.** If the restarted engine improves the primary speed metric (`ms/round` from `DS4_SOLO_STATS`, falling back to `decode ms/tok`) by at least `min_speedup_pct` without regressing `tok/s` or `ttft`, and confirms on a repeat pass:
+   - `.deeppeak/maya-ds4.good` and the SQLite baseline are updated.
+   - `docs/RESULTS.md` records the commit, metrics and speedup.
+   - The winning commit is promoted to `main` and pushed to `origin main`.
+   - Forge keeps working toward the next loop iteration.
+5. **Automatic rollback & fix loop.** On any post-restart failure (crash, startup timeout, Xid error, log fault, parity mismatch, or speed regression/noise):
+   - The candidate `maya-ds4` is stopped immediately.
+   - The candidate commit is cleanly reverted on `forge/auto` (`git revert`) and the revert is pushed to `origin forge/auto` (`main` is untouched).
+   - `.deeppeak/maya-ds4.good` is copied back to `build/maya-ds4` (instant, zero rebuild time) and the known-good engine is restarted until `/health` is OK.
+   - The failure diagnostics and reverted diff are fed back to local DeepSeek so it works to fix the failure on the next attempt (up to `max_fix_attempts`).
 
-**Automatic rollback** clears the switch and saves the inputs on:
-
-- any bit mismatch in an exact kernel
-- any NaN or infinity, crash or Xid error
-- ms per round more than 3 % worse than the control over 200 rounds
-
-`deeppeak rollback` returns to the last good set without a restart. `deeppeak safe-mode` disables every plugin.
+`./deeppeak rollback` restores `.deeppeak/maya-ds4.good` and restarts the last known-good engine on demand.
 
 ---
 
@@ -1005,65 +1006,16 @@ CREATE TABLE lesson (
 
 | Command | Does |
 |---|---|
-| `deeppeak probe` | Measure the hardware, print decisions |
-| `deeppeak build` | Build the engine in the pinned container |
-| `deeppeak serve` | Start the engine with the active kernel set |
-| `deeppeak profile` | Trace a fixed workload, update slots |
-| `deeppeak mine` | Create and rank hypotheses |
-| `deeppeak forge --slot S --candidates N` | Run the loop on one slot |
-| `deeppeak judge <candidate>` | Run all gates |
-| `deeppeak judge --self-test` | Check that all broken kernels are rejected |
-| `deeppeak bench <candidate> --to T-4` | Climb the ladder up to a step |
-| `deeppeak promote <candidate>` | Start the canary |
-| `deeppeak rollback`, `deeppeak safe-mode` | Undo |
-| `deeppeak report` | Write `docs/RESULTS.md` |
+| `./deeppeak probe` | Measure hardware facts and write `data/hw/<date>.json` |
+| `./deeppeak build` | Build `maya-ds4` and CPU tests for Skylake-SP + Volta `sm_70` |
+| `./deeppeak baseline` | Start `maya-ds4` (`--tp 2`), save `.deeppeak/maya-ds4.good`, record golden parity and baseline speed |
+| `./deeppeak run [--slot S] [--max-loops N]` | Run the autonomous write → build → push → restart → verify → promote / revert-and-fix loop |
+| `./deeppeak status` | Show current baseline, best speed, slot states, recent attempts and reverts |
+| `./deeppeak rollback` | Stop the current engine, restore `.deeppeak/maya-ds4.good` and restart it |
 
 ### 17.2 `deeppeak.toml`
 
-```toml
-[model]
-name = "DeepSeek-V4.1-Flash-1214"
-quant = "Maya-M"
-pack_dir = "~/deepseek/models/DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-M/maya-ds4"
-
-[engine]
-gpus = [0, 1]
-tensor_parallel = 2
-lane_threads_per_socket = 18
-reserved_cores_per_socket = 2
-max_context = 262144
-parallel = 3
-min_free_ram_gib = 16
-
-[build]
-image = "nvidia/cuda:12.9.1-devel-ubuntu24.04"
-cuda_arch = "70"
-cxx = "g++-13"
-cpu_flags = ["-march=skylake-avx512", "-mprefer-vector-width=256"]
-
-[author]
-base_url = "http://127.0.0.1:8080/v1"
-drafts_per_hypothesis = 4
-max_repairs = 3
-
-[forge]
-classes = ["exact"]
-candidates_per_level = 40
-islands = 3
-explore = 0.2
-pause_on_user_request = true
-
-[bench]
-warmup_s = 65
-min_effect_micro = 0.03
-min_effect_lane = 0.01
-max_foreign_cpu = 0.02
-
-[promote]
-canary_check_every = 1000
-live_check_every = 100000
-auto_live = false
-```
+The live configuration lives in [`deeppeak.toml`](deeppeak.toml) at the repository root and configures `[model]`, `[engine]`, `[build]`, `[git]`, `[author]`, `[loop]`, `[checks]`, `[bench]` and `[paths]`.
 
 ---
 

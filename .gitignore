@@ -1,3 +1,6 @@
 build/
 *.pyc
 __pycache__/
+.deeppeak/
+.venv/
+third_party/llama.cpp/
