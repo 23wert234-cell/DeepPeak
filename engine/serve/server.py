@@ -8699,7 +8699,10 @@ def make_handler(svc: Service):
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
 
-    from tllx_maya_bridge import install
+    try:
+        from tllx_maya_bridge import install
+    except ModuleNotFoundError:
+        return Handler
     return install(svc, Handler, ds4=True)
 
 
