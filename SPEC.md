@@ -7,7 +7,7 @@
 | Status | Draft 1, 30 December 2026. Nothing is implemented yet. |
 | Target | One machine: Penguin Relion XE1114GT, 2× Xeon Gold 6138, 2× Tesla V100-PCIE-16GB |
 | Model | DeepSeek-V4.1-Flash-1214 |
-| Starting point | A fork of [voltaseek](https://github.com/luis-7654/voltaseek) (MIT) at `46aea7bc` |
+| Starting point | A fork of [voltaseek](https://github.com/luis-7654/voltaseek) at `46aea7bc`. MIT, except the Qwen4 engine, which DeepPeak does not use |
 
 Every number carries a label:
 
@@ -152,7 +152,7 @@ Every published result lists its quant, KL, top-token agreement and routing sett
 
 | # | Decision | Reason |
 |---|---|---|
-| D1 | Fork voltaseek and keep its history | Same GPUs, same model, MIT, measured results and a live plugin loader |
+| D1 | Fork voltaseek and keep its history | Same GPUs, same model, measured results and a live plugin loader. MIT, except the Qwen4 engine, which needs an attribution notice if shared (`engine/LICENSES.md`) |
 | D2 | Model: `DeepSeek-V4.1-Flash-1214` | The model voltaseek is tuned for |
 | D3 | First quant: Unsloth `UD-IQ1_M` | Direct comparison with voltaseek, fits with room to spare |
 | D4 | CUDA 12.9.1, `sm_70`, `g++-13`, in a container | Last toolkit line with Volta |
