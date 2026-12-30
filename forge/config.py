@@ -144,6 +144,13 @@ class PathsConfig:
 
 
 @dataclass
+class WebConfig:
+    enabled: bool = True
+    host: str = "0.0.0.0"
+    port: int = 8090
+
+
+@dataclass
 class DeepPeakConfig:
     repo_root: Path
     config_path: Path
@@ -156,6 +163,7 @@ class DeepPeakConfig:
     checks: ChecksConfig = field(default_factory=ChecksConfig)
     bench: BenchConfig = field(default_factory=BenchConfig)
     paths: PathsConfig = field(default_factory=PathsConfig)
+    web: WebConfig = field(default_factory=WebConfig)
 
     @property
     def engine_binary(self) -> Path:
@@ -211,6 +219,7 @@ def load_config(config_path: str | Path | None = None, repo_root: str | Path | N
     c = _section(raw, "checks")
     be = _section(raw, "bench")
     p = _section(raw, "paths")
+    w = _section(raw, "web")
 
     env_raw = e.pop("env", {})
     env_dict = {str(k): str(v) for k, v in env_raw.items()} if isinstance(env_raw, dict) else {}
@@ -309,6 +318,11 @@ def load_config(config_path: str | Path | None = None, repo_root: str | Path | N
         paths=PathsConfig(
             state_dir=_expand(str(p.get("state_dir", ".deeppeak")), root),
             results_md=_expand(str(p.get("results_md", "docs/RESULTS.md")), root),
+        ),
+        web=WebConfig(
+            enabled=bool(w.get("enabled", True)),
+            host=str(w.get("host", "0.0.0.0")),
+            port=int(w.get("port", 8090)),
         ),
     )
     return cfg

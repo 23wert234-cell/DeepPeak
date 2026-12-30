@@ -15,6 +15,7 @@ from .db import ForgeDB, utcnow
 from .engine_mgr import EngineManager
 from .git_ops import GitOps
 from .isa_check import check_diff_safety
+from .live import LiveTracker
 from .slots import SlotSpec, get_slot
 from .verifier import BenchMetrics, Verifier
 
@@ -34,6 +35,7 @@ class ForgeLoop:
         engine: EngineManager | None = None,
         verifier: Verifier | None = None,
         author: KernelAuthor | None = None,
+        live: LiveTracker | None = None,
         log_fn: Callable[[str], None] = _log,
     ) -> None:
         self.cfg = cfg
@@ -43,8 +45,17 @@ class ForgeLoop:
         self.engine = engine or EngineManager(cfg)
         self.verifier = verifier or Verifier(cfg, self.engine)
         self.author = author or KernelAuthor(cfg)
-        self.log = log_fn
+        self.live = live or LiveTracker(cfg.paths.state_dir)
+        self._raw_log = log_fn
         self._stop_requested = False
+
+    def log(self, msg: str, level: str = "info") -> None:
+        self._raw_log(msg)
+        self.live.emit_event(msg, level=level)
+
+    def _sync_engine_log(self) -> None:
+        if self.engine.log_path is not None:
+            self.live.update(engine_log=str(self.engine.log_path))
 
     def request_stop(self, *_args: object) -> None:
         if self._stop_requested:
@@ -111,12 +122,15 @@ class ForgeLoop:
             self.db.set_kv("last_good_sha", head)
 
         if not self.engine.is_running():
+            self.live.set_phase("starting_engine", "Starting baseline maya-ds4 (--tp 2)")
             self.log("Starting baseline maya-ds4...")
             health = self.engine.start(tag="baseline", binary_path=self.cfg.engine_binary)
+            self._sync_engine_log()
             if not health.ok:
                 raise RuntimeError(f"Baseline engine failed to start: {'; '.join(health.reasons)}\n{health.log_tail[-1500:]}")
 
         if not self.cfg.baseline_parity_path.exists():
+            self.live.set_phase("baseline_parity", "Recording golden parity outputs")
             self.log("Recording baseline golden parity outputs (side-effect reference)...")
             pres = self.verifier.run_parity(baseline_path=None)
             if not pres.ok:
@@ -125,6 +139,7 @@ class ForgeLoop:
 
         base = self._baseline_metrics()
         if base is None:
+            self.live.set_phase("baseline_bench", "Measuring baseline decode speed")
             self.log("Measuring baseline speed...")
             base = self.verifier.measure_baseline()
             self.db.set_kv("baseline_metrics", base.to_dict())
@@ -170,19 +185,22 @@ class ForgeLoop:
         xid: bool = False,
     ) -> str:
         """Stop bad engine, revert commit on forge/auto & push, restore maya-ds4.good, restart healthy engine."""
-        self.log(f"ROLLBACK attempt #{attempt_id} ({stage}): {reason}")
+        self.live.set_phase("reverting", f"Reverting attempt #{attempt_id} ({stage})", detail=reason[:200])
+        self.log(f"ROLLBACK attempt #{attempt_id} ({stage}): {reason}", level="warn")
         self.engine.stop()
 
         if xid and self.cfg.loop.stop_gpu_on_xid and slot.kind == "gpu":
             self.db.set_kv("gpu_halted", True)
             self.db.set_kv("gpu_halted_reason", reason)
-            self.log("GPU work halted due to NVIDIA Xid error (clear gpu_halted in forge.db to resume GPU slots).")
+            self.log("GPU work halted due to NVIDIA Xid error (clear gpu_halted in forge.db to resume GPU slots).", level="error")
 
         revert_sha = self.git.revert_and_push(cand_sha, last_good_sha, reason)
         self.log(f"Reverted {cand_sha[:8]} -> {revert_sha[:8]} on {self.cfg.git.work_branch}")
 
         # Instant rollback using backed-up known-good binary, so local DeepSeek comes back online to fix it
+        self.live.set_phase("restarting", f"Restoring known-good maya-ds4 after rollback #{attempt_id}")
         rhealth = self.engine.rollback_and_restart(tag=f"rollback-{attempt_id}")
+        self._sync_engine_log()
         if not rhealth.ok:
             raise RuntimeError(
                 f"CRITICAL: known-good engine failed to restart after rollback: "
@@ -217,7 +235,9 @@ class ForgeLoop:
 
             # Ensure local DeepSeek is healthy before asking it to write/fix code
             if not self.engine.is_running():
+                self.live.set_phase("starting_engine", "Restarting healthy maya-ds4 before author turn")
                 h = self.engine.start(tag="recover", binary_path=self.cfg.engine_binary)
+                self._sync_engine_log()
                 if not h.ok:
                     raise RuntimeError(f"Engine down before author turn: {'; '.join(h.reasons)}")
 
@@ -234,19 +254,48 @@ class ForgeLoop:
 
             mode_label = f"fix #{fix_idx}" if fix_idx > 0 else "new kernel"
             self.log(f"--- Attempt #{attempt_id} [{slot.id}] ({mode_label}) ---")
+            self.live.set_phase(
+                "authoring",
+                f"DeepSeek writing {mode_label} for {slot.id}",
+                detail=f"Attempt #{attempt_id} — streaming response from local DeepSeek",
+                slot_id=slot.id,
+                attempt_id=attempt_id,
+                fix_index=fix_idx,
+                title="",
+                hypothesis="",
+            )
+            self.live.reset_author_stream(f"# Attempt #{attempt_id} [{slot.id}] ({mode_label})")
 
-            # 1. Ask DeepSeek to write or fix the kernel
+            # 1. Ask DeepSeek to write or fix the kernel (streaming live chunks to web viewer + periodic terminal updates)
             lessons = self.db.recent_lessons(slot.id, limit=8)
+            author_t0 = time.monotonic()
+            last_progress_log = author_t0
+            chunk_counter = [0]
+
+            def _on_author_chunk(kind: str, text: str) -> None:
+                nonlocal last_progress_log
+                chunk_counter[0] += 1
+                self.live.append_author_chunk(kind, text)
+                now = time.monotonic()
+                if now - last_progress_log >= 10.0:
+                    last_progress_log = now
+                    self._raw_log(
+                        f"  ... DeepSeek streaming ({kind}): {chunk_counter[0]} chunks ({now - author_t0:.0f}s)"
+                    )
+
             try:
                 proposal = self.author.propose(
                     slot=slot,
                     baseline_summary=self._baseline_summary(baseline),
                     lessons=lessons,
                     feedback=feedback,
+                    on_chunk=_on_author_chunk,
                 )
+                self.live.finish_author_stream()
             except Exception as exc:
+                self.live.finish_author_stream()
                 reason = f"Author proposal/parse failed: {exc}"
-                self.log(reason)
+                self.log(reason, level="error")
                 self.db.update_attempt(
                     attempt_id, status="failed", failed_stage="author", reason=reason[:1000], finished_at=utcnow()
                 )
@@ -255,7 +304,10 @@ class ForgeLoop:
                 continue
 
             (attempt_dir / "author_raw.txt").write_text(proposal.raw_response, encoding="utf-8")
+            if proposal.reasoning:
+                (attempt_dir / "author_reasoning.txt").write_text(proposal.reasoning, encoding="utf-8")
             self.db.update_attempt(attempt_id, title=proposal.title, hypothesis=proposal.hypothesis)
+            self.live.update(title=proposal.title, hypothesis=proposal.hypothesis)
 
             if self._stop_requested:
                 self.db.update_attempt(
@@ -322,14 +374,20 @@ class ForgeLoop:
                     continue
 
             # 4. Incremental build into staging binary + objdump ISA check + unit tests (while good engine stays up!)
+            self.live.set_phase("building", f"Building candidate: {proposal.title}", detail=", ".join(slot.build_targets))
+            self.live.reset_build_log(f"# Attempt #{attempt_id} [{slot.id}]: {proposal.title}")
             self.log(f"Building & pre-checking candidate: {proposal.title}")
-            bres = self.builder.build_and_precheck(slot)
+            bres = self.builder.build_and_precheck(
+                slot,
+                on_output=self.live.append_build_log,
+                on_stage=lambda st, desc: self.live.set_phase(st, desc, detail=proposal.title),
+            )
             (attempt_dir / "build.log").write_text(bres.log_tail, encoding="utf-8")
             if not bres.ok:
                 self.git.restore_working_tree()
                 if self.cfg.good_binary.exists():
                     self.engine.restore_good_binary()
-                self.log(f"Pre-restart gate failed ({bres.stage}): {bres.summary}")
+                self.log(f"Pre-restart gate failed ({bres.stage}): {bres.summary}", level="warn")
                 self.db.update_attempt(
                     attempt_id,
                     status="failed",
@@ -349,6 +407,7 @@ class ForgeLoop:
                 continue
 
             # 5. Commit & push candidate to forge/auto
+            self.live.set_phase("pushing", f"Committing & pushing candidate to {self.cfg.git.work_branch}", detail=proposal.title)
             commit_msg = (
                 f"forge({slot.id}): {proposal.title}\n\n"
                 f"Attempt: #{attempt_id} (fix_index={fix_idx})\n"
@@ -360,8 +419,10 @@ class ForgeLoop:
 
             # 6. Restart maya-ds4 with the newly built candidate binary
             assert bres.candidate_binary is not None
+            self.live.set_phase("restarting", f"Restarting maya-ds4 with {cand_sha[:8]}", detail=proposal.title)
             self.log(f"Restarting maya-ds4 with candidate binary ({cand_sha[:8]})...")
             health = self.engine.restart_with(tag=f"attempt-{attempt_id}-{cand_sha[:8]}", candidate_binary=bres.candidate_binary)
+            self._sync_engine_log()
             if not health.ok:
                 reason = "; ".join(health.reasons)
                 self._rollback_candidate(
@@ -377,6 +438,7 @@ class ForgeLoop:
                 continue
 
             # 7. Side-effect checks: greedy parity, sanity, logs, Xid, RAM
+            self.live.set_phase("parity", f"Checking greedy parity & side effects ({cand_sha[:8]})", detail=proposal.title)
             self.log("Running side-effect & greedy parity verification...")
             log_mark = self.engine.log_size()
             pres = self.verifier.run_parity(
@@ -408,6 +470,7 @@ class ForgeLoop:
                 continue
 
             self.db.update_attempt(attempt_id, parity_ok=1)
+            self.live.set_phase("benchmarking", f"Benchmarking decode speed ({cand_sha[:8]})", detail=proposal.title)
             self.log("Side-effect & parity checks PASSED. Measuring speed...")
 
             # 8. Speed check (with confirmation pass if faster)
@@ -487,7 +550,8 @@ class ForgeLoop:
                 continue
 
             # 9. WINNER! Faster and zero bad side effects -> keep, update baseline, promote to main, next loop!
-            self.log(f"WIN attempt #{attempt_id}: {verdict.reason}")
+            self.live.set_phase("promoting", f"Promoting win #{attempt_id} ({verdict.speedup_pct:+.2f}%) to {self.cfg.git.main_branch}", detail=proposal.title)
+            self.log(f"WIN attempt #{attempt_id}: {verdict.reason}", level="win")
             self.engine.backup_good_binary(self.cfg.engine_binary)
 
             results_path = self._append_results_md(
@@ -543,12 +607,13 @@ class ForgeLoop:
         except ValueError:
             pass
 
-        self.ensure_baseline()
+        self.live.start_session()
         wins = 0
         cursor = 0
         loop_idx = 0
 
         try:
+            self.ensure_baseline()
             while not self._stop_requested:
                 if limit > 0 and loop_idx >= limit:
                     self.log(f"Reached max_loops={limit}; stopping cleanly.")
@@ -558,11 +623,15 @@ class ForgeLoop:
                     self.log("No open slots remaining; stopping cleanly.")
                     break
                 loop_idx += 1
+                self.live.update(loop_index=loop_idx, wins_session=wins, slot_id=slot.id)
                 self.log(f"=== Loop #{loop_idx} (slot={slot.id}, wins_so_far={wins}) ===")
                 if self._run_slot_cycle(slot):
                     wins += 1
+                    self.live.update(wins_session=wins)
                 if not self._stop_requested and self.cfg.loop.cooldown_s > 0:
+                    self.live.set_phase("cooldown", f"Cooling down ({self.cfg.loop.cooldown_s:.0f}s) before next loop")
                     time.sleep(self.cfg.loop.cooldown_s)
         finally:
             self.log(f"Campaign finished: {loop_idx} loop(s), {wins} promoted win(s).")
+            self.live.end_session(f"Finished: {loop_idx} loop(s), {wins} win(s)")
         return wins

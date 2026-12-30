@@ -1,0 +1,763 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeepPeak Forge — Live Viewer</title>
+<style>
+  :root {
+    --bg: #080c14;
+    --panel: #0f1623;
+    --panel-2: #141d2e;
+    --border: #1f2b3f;
+    --border-hi: #2d3f5c;
+    --text: #e6edf7;
+    --muted: #8b9bb4;
+    --dim: #5d6f8a;
+    --cyan: #38bdf8;
+    --emerald: #10b981;
+    --amber: #f59e0b;
+    --rose: #f43f5e;
+    --violet: #a78bfa;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 14px; line-height: 1.45; }
+  a { color: var(--cyan); text-decoration: none; }
+  code, pre, .mono { font-family: var(--mono); }
+  .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  /* Header */
+  header {
+    position: sticky; top: 0; z-index: 30;
+    background: rgba(8, 12, 20, 0.92); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 20px; display: flex; flex-wrap: wrap; align-items: center; gap: 14px; justify-content: space-between;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .logo-mark {
+    width: 30px; height: 30px; border-radius: 8px;
+    background: linear-gradient(135deg, #0ea5e9, #10b981);
+    display: grid; place-items: center; font-weight: 800; color: #041019; font-family: var(--mono); font-size: 15px;
+  }
+  .brand h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+  .brand .sub { font-size: 12px; color: var(--muted); }
+
+  .status-cluster { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
+  .dot.live { background: var(--emerald); box-shadow: 0 0 0 0 rgba(16,185,129,0.7); animation: pulse 1.8s infinite; }
+  .dot.warn { background: var(--amber); animation: pulse-amber 1.8s infinite; }
+  .dot.err { background: var(--rose); }
+  @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(16,185,129,0.65); } 70% { box-shadow: 0 0 0 8px rgba(16,185,129,0); } 100% { box-shadow: 0 0 0 0 rgba(16,185,129,0); } }
+  @keyframes pulse-amber { 0% { box-shadow: 0 0 0 0 rgba(245,158,11,0.65); } 70% { box-shadow: 0 0 0 8px rgba(245,158,11,0); } 100% { box-shadow: 0 0 0 0 rgba(245,158,11,0); } }
+
+  button.btn {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border-hi);
+    border-radius: 7px; padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  button.btn:hover { background: #1b283f; }
+  button.btn.active { border-color: var(--cyan); color: var(--cyan); }
+
+  main { max-width: 1520px; margin: 0 auto; padding: 16px 20px 40px; display: flex; flex-direction: column; gap: 16px; }
+
+  /* Active banner & pipeline stepper */
+  .banner {
+    background: linear-gradient(90deg, rgba(14,165,233,0.10), rgba(16,185,129,0.06) 60%, var(--panel));
+    border: 1px solid var(--border-hi); border-radius: 12px; padding: 14px 18px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .banner-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+  .phase-title { font-size: 16px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+  .phase-detail { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+  .phase-meta { display: flex; gap: 16px; align-items: center; font-size: 12px; color: var(--muted); }
+  .phase-meta strong { color: var(--text); font-family: var(--mono); }
+
+  .stepper { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; }
+  .step {
+    background: rgba(15, 22, 35, 0.75); border: 1px solid var(--border); border-radius: 7px;
+    padding: 6px 8px; text-align: center; font-size: 11px; font-weight: 600; color: var(--dim);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: all 0.2s;
+  }
+  .step.done { border-color: rgba(16,185,129,0.35); color: #6ee7b7; background: rgba(16,185,129,0.08); }
+  .step.active { border-color: var(--cyan); color: #e0f2fe; background: rgba(56,189,248,0.16); box-shadow: 0 0 14px rgba(56,189,248,0.18); }
+  .step.warn { border-color: var(--amber); color: #fef3c7; background: rgba(245,158,11,0.16); }
+
+  /* KPI Grid */
+  .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+  .card-title { font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+  .kpi-val { font-size: 26px; font-weight: 700; font-family: var(--mono); letter-spacing: -0.02em; }
+  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; display: flex; gap: 10px; flex-wrap: wrap; }
+  .gain-pos { color: var(--emerald); font-weight: 700; }
+  .gain-neg { color: var(--rose); font-weight: 700; }
+
+  .bar-row { margin-top: 6px; }
+  .bar-head { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--muted); margin-bottom: 3px; }
+  .bar-track { height: 6px; background: #1a2436; border-radius: 999px; overflow: hidden; }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, var(--cyan), var(--emerald)); border-radius: 999px; transition: width 0.3s; }
+
+  /* Main split */
+  .split { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+  .stack { display: flex; flex-direction: column; gap: 16px; }
+
+  /* Console tabs */
+  .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 10px; margin-bottom: 10px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+  .tab-group { display: flex; gap: 6px; flex-wrap: wrap; }
+  .tab {
+    background: transparent; color: var(--muted); border: 1px solid transparent; border-radius: 7px;
+    padding: 6px 11px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+  }
+  .tab:hover { color: var(--text); background: var(--panel-2); }
+  .tab.active { color: var(--cyan); background: rgba(56,189,248,0.10); border-color: rgba(56,189,248,0.35); }
+  .console {
+    background: #060a11; border: 1px solid var(--border); border-radius: 9px;
+    height: 460px; overflow: auto; padding: 12px 14px;
+    font-family: var(--mono); font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; color: #d5e0f0;
+  }
+  .console .empty { color: var(--dim); font-style: italic; }
+
+  /* Activity events */
+  .ev-row { display: grid; grid-template-columns: 74px 92px 1fr; gap: 8px; padding: 4px 0; border-bottom: 1px solid rgba(31,43,63,0.45); font-size: 12px; }
+  .ev-ts { color: var(--dim); }
+  .ev-phase { color: var(--cyan); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ev-msg.win { color: var(--emerald); font-weight: 600; }
+  .ev-msg.warn { color: var(--amber); }
+  .ev-msg.error { color: var(--rose); }
+
+  /* Chart */
+  .chart-wrap { width: 100%; height: 205px; }
+  svg.chart { width: 100%; height: 100%; overflow: visible; }
+
+  /* Slots */
+  .slot-list { display: flex; flex-direction: column; gap: 8px; }
+  .slot-item {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .slot-item.active { border-color: var(--cyan); background: rgba(56,189,248,0.08); }
+  .slot-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .slot-id { font-family: var(--mono); font-weight: 700; font-size: 12.5px; }
+  .slot-desc { font-size: 12px; color: var(--muted); }
+  .tag {
+    display: inline-block; padding: 1px 7px; border-radius: 5px; font-size: 10.5px; font-weight: 700;
+    text-transform: uppercase; letter-spacing: 0.04em; font-family: var(--mono);
+  }
+  .tag-cpu { background: rgba(56,189,248,0.14); color: var(--cyan); }
+  .tag-gpu { background: rgba(167,139,250,0.16); color: var(--violet); }
+  .tag-promoted { background: rgba(16,185,129,0.16); color: var(--emerald); }
+  .tag-reverted { background: rgba(245,158,11,0.16); color: var(--amber); }
+  .tag-failed { background: rgba(244,63,94,0.16); color: var(--rose); }
+  .tag-running { background: rgba(56,189,248,0.16); color: var(--cyan); }
+  .tag-skipped { background: rgba(139,155,180,0.14); color: var(--muted); }
+
+  /* Attempts table */
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  td { padding: 8px 10px; border-bottom: 1px solid rgba(31,43,63,0.55); vertical-align: middle; }
+  tbody tr { cursor: pointer; transition: background 0.12s; }
+  tbody tr:hover { background: rgba(56,189,248,0.07); }
+  tbody tr.selected { background: rgba(56,189,248,0.12); }
+
+  /* Inspector Modal */
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(3, 6, 12, 0.72); backdrop-filter: blur(4px);
+    z-index: 50; display: none; justify-content: flex-end;
+  }
+  .modal-backdrop.open { display: flex; }
+  .drawer {
+    width: min(860px, 95vw); height: 100vh; background: var(--panel); border-left: 1px solid var(--border-hi);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .drawer-head { padding: 14px 18px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  .drawer-body { padding: 14px 18px; overflow: auto; flex: 1; display: flex; flex-direction: column; gap: 12px; }
+  .diff-box {
+    background: #060a11; border: 1px solid var(--border); border-radius: 9px; padding: 10px 0;
+    font-family: var(--mono); font-size: 12px; line-height: 1.5; overflow: auto; max-height: 62vh;
+  }
+  .dl { padding: 0 12px; white-space: pre-wrap; word-break: break-word; }
+  .dl.add { background: rgba(16,185,129,0.14); color: #86efac; }
+  .dl.del { background: rgba(244,63,94,0.14); color: #fda4af; }
+  .dl.hunk { background: rgba(56,189,248,0.12); color: #7dd3fc; }
+  .dl.hdr { color: #cbd5e1; font-weight: 700; }
+
+  @media (max-width: 1120px) {
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .split { grid-template-columns: 1fr; }
+    .stepper { grid-template-columns: repeat(4, 1fr); }
+  }
+  @media (max-width: 640px) {
+    .kpis { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <div class="logo-mark">DP</div>
+    <div>
+      <h1>DeepPeak Forge</h1>
+      <div class="sub" id="modelSubtitle">Loading configuration…</div>
+    </div>
+  </div>
+  <div class="status-cluster">
+    <span class="pill" id="livePill"><span class="dot" id="liveDot"></span><span id="liveText">Connecting…</span></span>
+    <span class="pill mono" id="gitPill">git: —</span>
+    <span class="pill" id="enginePill"><span class="dot" id="engineDot"></span><span id="engineText">maya-ds4: —</span></span>
+    <button class="btn" id="pauseBtn" onclick="togglePause()">Pause</button>
+  </div>
+</header>
+
+<main>
+  <!-- Live Phase Banner -->
+  <section class="banner">
+    <div class="banner-top">
+      <div>
+        <div class="phase-title">
+          <span id="phaseBadge" class="tag tag-running">IDLE</span>
+          <span id="phaseLabel">Waiting for snapshot…</span>
+        </div>
+        <div class="phase-detail" id="phaseDetail"></div>
+      </div>
+      <div class="phase-meta">
+        <div>Loop <strong id="metaLoop">—</strong></div>
+        <div>Slot <strong id="metaSlot">—</strong></div>
+        <div>Attempt <strong id="metaAttempt">—</strong></div>
+        <div>Phase time <strong id="metaElapsed">00:00</strong></div>
+      </div>
+    </div>
+    <div class="stepper" id="stepper">
+      <div class="step" data-stage="starting_engine">1. Start</div>
+      <div class="step" data-stage="authoring">2. Write / Fix</div>
+      <div class="step" data-stage="building">3. Build</div>
+      <div class="step" data-stage="unit_tests">4. ISA &amp; Tests</div>
+      <div class="step" data-stage="pushing">5. Git Push</div>
+      <div class="step" data-stage="restarting">6. Restart</div>
+      <div class="step" data-stage="parity">7. Parity</div>
+      <div class="step" data-stage="benchmarking">8. Speed / Ship</div>
+    </div>
+  </section>
+
+  <!-- KPI Cards -->
+  <section class="kpis">
+    <div class="card">
+      <div class="card-title"><span>Primary Latency</span><span id="metricName" class="mono">ms/round</span></div>
+      <div class="kpi-val" id="kpiMs">—</div>
+      <div class="kpi-sub" id="kpiMsSub">Baseline: —</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Decode Throughput</span><span>Goal ~95 tok/s</span></div>
+      <div class="kpi-val" id="kpiTps">—</div>
+      <div class="kpi-sub" id="kpiTpsSub">TTFT: —</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Campaign Results</span><span id="kpiTotalAtt" class="mono">0 attempts</span></div>
+      <div class="kpi-val" id="kpiWins">—</div>
+      <div class="kpi-sub" id="kpiCountsSub">Promoted: 0 · Reverted: 0 · Failed: 0</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Server Hardware</span><span id="kpiLoad" class="mono">load —</span></div>
+      <div id="hwBars" style="font-size:12px; color:var(--muted);">Reading telemetry…</div>
+    </div>
+  </section>
+
+  <!-- Main Workspace -->
+  <section class="split">
+    <div class="card">
+      <div class="tabs">
+        <div class="tab-group">
+          <button class="tab active" data-tab="author" onclick="selectTab('author')">DeepSeek Live <span id="authorCount" class="mono" style="opacity:0.7"></span></button>
+          <button class="tab" data-tab="events" onclick="selectTab('events')">Activity Feed</button>
+          <button class="tab" data-tab="build" onclick="selectTab('build')">Build &amp; Tests</button>
+          <button class="tab" data-tab="engine" onclick="selectTab('engine')">Engine Log (maya-ds4)</button>
+        </div>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <label style="font-size:12px; color:var(--muted); display:flex; align-items:center; gap:5px; cursor:pointer;">
+            <input type="checkbox" id="autoScroll" checked> Auto-scroll
+          </label>
+        </div>
+      </div>
+      <div id="consoleBox" class="console"><span class="empty">Waiting for output…</span></div>
+    </div>
+
+    <div class="stack">
+      <div class="card">
+        <div class="card-title"><span>Speed History</span><span id="chartLegend" class="mono">ms/round (lower is faster)</span></div>
+        <div class="chart-wrap" id="chartWrap"><div style="color:var(--dim); padding-top:75px; text-align:center;">No benchmark points yet</div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Optimization Slots</span><span id="slotSummary" class="mono"></span></div>
+        <div class="slot-list" id="slotList"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Attempts Table -->
+  <section class="card">
+    <div class="tabs" style="margin-bottom:6px;">
+      <div style="font-weight:700; font-size:14px;">Attempts History <span style="font-size:12px; color:var(--muted); font-weight:400;">(click any row to inspect diff &amp; logs)</span></div>
+      <div class="tab-group" id="filterBar">
+        <button class="tab active" data-filter="all" onclick="setFilter('all')">All</button>
+        <button class="tab" data-filter="promoted" onclick="setFilter('promoted')">Promoted</button>
+        <button class="tab" data-filter="reverted" onclick="setFilter('reverted')">Reverted</button>
+        <button class="tab" data-filter="failed" onclick="setFilter('failed')">Failed</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Slot</th>
+            <th>Title / Change</th>
+            <th>Status</th>
+            <th>Stage</th>
+            <th>ms/round</th>
+            <th>Gain</th>
+            <th>tok/s</th>
+            <th>Commit</th>
+            <th>Time (UTC)</th>
+          </tr>
+        </thead>
+        <tbody id="attemptsBody">
+          <tr><td colspan="10" style="color:var(--dim); text-align:center; padding:18px;">No attempts recorded yet</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<!-- Attempt Inspector Drawer -->
+<div class="modal-backdrop" id="drawerBackdrop" onclick="if (event.target === this) closeDrawer()">
+  <div class="drawer">
+    <div class="drawer-head">
+      <div>
+        <div style="font-size:15px; font-weight:700;" id="drawerTitle">Attempt #—</div>
+        <div style="font-size:12px; color:var(--muted);" id="drawerSub"></div>
+      </div>
+      <button class="btn" onclick="closeDrawer()">Close ✕</button>
+    </div>
+    <div class="drawer-body">
+      <div id="drawerMeta" style="display:flex; flex-wrap:wrap; gap:8px;"></div>
+      <div id="drawerHyp" class="card" style="padding:10px 12px; font-size:12.5px; display:none;"></div>
+      <div id="drawerReason" class="card" style="padding:10px 12px; font-size:12.5px; border-color:rgba(245,158,11,0.45); display:none;"></div>
+      <div class="tab-group" id="drawerTabs">
+        <button class="tab active" data-dtab="diff" onclick="selectDrawerTab('diff')">Patch Diff</button>
+        <button class="tab" data-dtab="author_raw" onclick="selectDrawerTab('author_raw')">DeepSeek Output</button>
+        <button class="tab" data-dtab="author_reasoning" onclick="selectDrawerTab('author_reasoning')">Reasoning</button>
+        <button class="tab" data-dtab="build_log" onclick="selectDrawerTab('build_log')">Build &amp; Tests</button>
+      </div>
+      <div id="drawerContent"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+let paused = false;
+let activeTab = 'author';
+let activeFilter = 'all';
+let lastSnap = null;
+let phaseStartedMs = null;
+let selectedAttemptId = null;
+let drawerDetail = null;
+let drawerTab = 'diff';
+
+const streamBuf = {
+  author: { offset: 0, text: '' },
+  build: { offset: 0, text: '' },
+  engine: { offset: 0, text: '' },
+};
+
+const STAGE_ORDER = [
+  'starting_engine', 'authoring', 'building', 'unit_tests',
+  'pushing', 'restarting', 'parity', 'benchmarking'
+];
+const PHASE_TO_STEP = {
+  starting: 0, starting_engine: 0, baseline_parity: 0, baseline_bench: 0,
+  authoring: 1,
+  building: 2,
+  isa_check: 3, unit_tests: 3,
+  pushing: 4,
+  restarting: 5,
+  parity: 6,
+  benchmarking: 7, promoting: 7, reverting: 7, cooldown: 7,
+};
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function fmtTime(iso) {
+  if (!iso) return '—';
+  const m = String(iso).match(/T(\d{2}:\d{2}:\d{2})/);
+  return m ? m[1] : iso;
+}
+
+function fmtElapsed(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return h > 0
+    ? `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(r).padStart(2,'0')}`
+    : `${String(m).padStart(2,'0')}:${String(r).padStart(2,'0')}`;
+}
+
+function togglePause() {
+  paused = !paused;
+  const btn = document.getElementById('pauseBtn');
+  btn.textContent = paused ? 'Resume' : 'Pause';
+  btn.classList.toggle('active', paused);
+}
+
+function selectTab(tab) {
+  activeTab = tab;
+  document.querySelectorAll('.tabs .tab[data-tab]').forEach(el => {
+    el.classList.toggle('active', el.dataset.tab === tab);
+  });
+  renderConsole(true);
+  if (tab !== 'events') pollStream(tab);
+}
+
+function setFilter(f) {
+  activeFilter = f;
+  document.querySelectorAll('#filterBar .tab').forEach(el => {
+    el.classList.toggle('active', el.dataset.filter === f);
+  });
+  if (lastSnap) renderAttempts(lastSnap.attempts);
+}
+
+function renderConsole(forceBottom = false) {
+  const box = document.getElementById('consoleBox');
+  const stick = forceBottom || (document.getElementById('autoScroll').checked &&
+    (box.scrollHeight - box.scrollTop - box.clientHeight < 60));
+
+  if (activeTab === 'events') {
+    const evs = (lastSnap && lastSnap.events) || [];
+    if (!evs.length) {
+      box.innerHTML = '<span class="empty">No events yet.</span>';
+      return;
+    }
+    box.innerHTML = evs.map(e => {
+      const lv = esc(e.level || 'info');
+      return `<div class="ev-row"><span class="ev-ts">${esc(fmtTime(e.ts))}</span><span class="ev-phase">${esc(e.phase || 'forge')}</span><span class="ev-msg ${lv}">${esc(e.message)}</span></div>`;
+    }).join('');
+  } else {
+    const txt = streamBuf[activeTab].text;
+    if (!txt) {
+      const hint = activeTab === 'author'
+        ? 'No DeepSeek output yet. Live reasoning & code will stream here during authoring.'
+        : activeTab === 'build'
+        ? 'No build output yet.'
+        : 'No maya-ds4 log found yet.';
+      box.innerHTML = `<span class="empty">${hint}</span>`;
+    } else {
+      box.textContent = txt;
+    }
+  }
+  if (stick) box.scrollTop = box.scrollHeight;
+}
+
+function renderChart(series) {
+  const wrap = document.getElementById('chartWrap');
+  if (!series || series.length === 0) {
+    wrap.innerHTML = '<div style="color:var(--dim); padding-top:75px; text-align:center;">No benchmark points yet</div>';
+    return;
+  }
+  const W = 440, H = 190, padL = 44, padR = 16, padT = 16, padB = 26;
+  const vals = series.map(p => Number(p.ms)).filter(v => isFinite(v));
+  const minV = Math.min(...vals) * 0.94;
+  const maxV = Math.max(...vals) * 1.06;
+  const span = Math.max(0.5, maxV - minV);
+  const xAt = i => series.length === 1 ? (padL + (W - padL - padR) / 2) : padL + (i / (series.length - 1)) * (W - padL - padR);
+  const yAt = v => padT + ((maxV - v) / span) * (H - padT - padB);
+
+  const gridLines = [0, 0.5, 1].map(t => {
+    const v = maxV - t * span;
+    const y = padT + t * (H - padT - padB);
+    return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#1f2b3f" stroke-dasharray="3 3"/>
+            <text x="${padL - 6}" y="${y + 4}" text-anchor="end" fill="#6b7f9c" font-size="10" font-family="var(--mono)">${v.toFixed(1)}</text>`;
+  }).join('');
+
+  // Connect baseline + promoted wins to show best frontier
+  const bestPts = series.map((p, i) => ({...p, i})).filter(p => p.status === 'baseline' || p.status === 'promoted');
+  const poly = bestPts.map(p => `${xAt(p.i).toFixed(1)},${yAt(p.ms).toFixed(1)}`).join(' ');
+
+  const dots = series.map((p, i) => {
+    const x = xAt(i), y = yAt(p.ms);
+    const col = p.status === 'promoted' ? '#10b981' : p.status === 'baseline' ? '#38bdf8' : '#f59e0b';
+    const r = p.status === 'promoted' || p.status === 'baseline' ? 4.5 : 3.2;
+    const tip = `${p.label} (${p.status}): ${Number(p.ms).toFixed(2)} ms/round, ${p.tps ? Number(p.tps).toFixed(1) + ' tok/s' : ''} — ${p.title || ''}`;
+    return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${r}" fill="${col}" stroke="#080c14" stroke-width="1.5"><title>${esc(tip)}</title></circle>
+            ${(i === 0 || i === series.length - 1 || p.status === 'promoted') ? `<text x="${x.toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="#6b7f9c" font-size="9.5" font-family="var(--mono)">${esc(p.label)}</text>` : ''}`;
+  }).join('');
+
+  wrap.innerHTML = `<svg class="chart" viewBox="0 0 ${W} ${H}">
+    ${gridLines}
+    ${bestPts.length > 1 ? `<polyline fill="none" stroke="#10b981" stroke-width="2.2" points="${poly}"/>` : ''}
+    ${dots}
+  </svg>`;
+}
+
+function renderSlots(slots, activeSlotId) {
+  const el = document.getElementById('slotList');
+  const openN = slots.filter(s => s.state === 'open').length;
+  document.getElementById('slotSummary').textContent = `${openN}/${slots.length} open`;
+  el.innerHTML = slots.map(s => {
+    const isActive = s.id === activeSlotId;
+    return `<div class="slot-item ${isActive ? 'active' : ''}">
+      <div class="slot-top">
+        <span class="slot-id">${esc(s.id)}</span>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <span class="tag tag-${s.kind}">${esc(s.kind)}</span>
+          <span class="mono" style="font-size:11.5px; color:${s.wins > 0 ? 'var(--emerald)' : 'var(--muted)'};">${s.wins}W / ${s.attempts}A</span>
+        </div>
+      </div>
+      <div class="slot-desc">${esc(s.title)}</div>
+    </div>`;
+  }).join('');
+}
+
+function renderAttempts(attempts) {
+  const tbody = document.getElementById('attemptsBody');
+  const rows = (attempts || []).filter(a => activeFilter === 'all' || a.status === activeFilter);
+  if (!rows.length) {
+    tbody.innerHTML = `<tr><td colspan="10" style="color:var(--dim); text-align:center; padding:18px;">No matching attempts</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = rows.map(a => {
+    const gain = a.speedup_pct != null ? `${a.speedup_pct >= 0 ? '+' : ''}${Number(a.speedup_pct).toFixed(2)}%` : '—';
+    const gainCls = a.speedup_pct != null ? (a.speedup_pct > 0 ? 'gain-pos' : 'gain-neg') : '';
+    const ms = a.primary_ms_after != null ? `${Number(a.primary_ms_after).toFixed(2)}` : '—';
+    const tps = a.tps_after != null ? `${Number(a.tps_after).toFixed(1)}` : '—';
+    const sha = (a.promoted_sha || a.commit_sha || '').slice(0, 8) || '—';
+    const fixTag = a.fix_index > 0 ? `<span style="color:var(--amber); font-size:11px;">[fix #${a.fix_index}]</span> ` : '';
+    return `<tr class="${a.id === selectedAttemptId ? 'selected' : ''}" onclick="openAttempt(${a.id})">
+      <td class="num">#${a.id}</td>
+      <td class="mono" style="font-size:12px;">${esc(a.slot_id)}</td>
+      <td>${fixTag}${esc(a.title || a.reason || '(in progress)')}</td>
+      <td><span class="tag tag-${esc(a.status)}">${esc(a.status)}</span></td>
+      <td class="mono" style="color:var(--muted); font-size:11.5px;">${esc(a.failed_stage || '—')}</td>
+      <td class="num">${ms}</td>
+      <td class="num ${gainCls}">${gain}</td>
+      <td class="num">${tps}</td>
+      <td class="mono" style="color:var(--muted);">${esc(sha)}</td>
+      <td class="num" style="color:var(--dim);">${esc(fmtTime(a.created_at))}</td>
+    </tr>`;
+  }).join('');
+}
+
+function renderSnapshot(s) {
+  lastSnap = s;
+  const m = s.model || {};
+  document.getElementById('modelSubtitle').textContent =
+    `${m.name || 'DeepSeek'} (${m.quant || 'Maya-M'}) · --tp ${m.tp || 2} · ${m.cpu_threads || 36} CPU threads`;
+
+  const live = s.live || {};
+  const running = Boolean(live.running);
+  const phase = live.phase || 'idle';
+  const liveDot = document.getElementById('liveDot');
+  liveDot.className = 'dot ' + (running ? (phase === 'reverting' ? 'warn' : 'live') : '');
+  document.getElementById('liveText').textContent = running ? 'Forge Running' : 'Idle / Stopped';
+
+  const g = s.git || {};
+  document.getElementById('gitPill').textContent = `${g.branch || '—'} @ ${g.sha || '—'}`;
+
+  const eng = (s.system && s.system.engine) || {};
+  document.getElementById('engineDot').className = 'dot ' + (eng.online ? 'live' : 'err');
+  document.getElementById('engineText').textContent = eng.online ? 'maya-ds4: online' : 'maya-ds4: offline';
+
+  // Phase banner
+  const pb = document.getElementById('phaseBadge');
+  pb.textContent = phase.toUpperCase();
+  pb.className = 'tag ' + (phase === 'reverting' ? 'tag-reverted' : phase === 'promoting' ? 'tag-promoted' : running ? 'tag-running' : 'tag-skipped');
+  document.getElementById('phaseLabel').textContent = live.phase_label || 'Idle';
+  document.getElementById('phaseDetail').textContent = live.title ? `${live.title}${live.detail ? ' — ' + live.detail : ''}` : (live.detail || '');
+  document.getElementById('metaLoop').textContent = live.loop_index ? `#${live.loop_index}` : '—';
+  document.getElementById('metaSlot').textContent = live.slot_id || '—';
+  document.getElementById('metaAttempt').textContent = live.attempt_id ? `#${live.attempt_id}` : '—';
+  phaseStartedMs = live.phase_started_at ? Date.parse(live.phase_started_at) : null;
+
+  const ac = live.author_chunks || 0;
+  document.getElementById('authorCount').textContent = ac > 0 ? `(${ac})` : '';
+
+  // Stepper
+  const stepIdx = PHASE_TO_STEP[phase] ?? -1;
+  document.querySelectorAll('#stepper .step').forEach((el, idx) => {
+    el.className = 'step';
+    if (!running || stepIdx < 0) return;
+    if (idx < stepIdx) el.classList.add('done');
+    else if (idx === stepIdx) el.classList.add(phase === 'reverting' ? 'warn' : 'active');
+  });
+
+  // KPIs
+  const met = s.metrics || {};
+  const init = met.initial, cur = met.current;
+  if (cur) {
+    document.getElementById('metricName').textContent = cur.metric_name || 'ms/round';
+    document.getElementById('kpiMs').textContent = `${Number(cur.primary_ms).toFixed(2)} ms`;
+    const gainHtml = met.total_gain_pct != null
+      ? `<span class="${met.total_gain_pct >= 0 ? 'gain-pos' : 'gain-neg'}">${met.total_gain_pct >= 0 ? '+' : ''}${met.total_gain_pct.toFixed(2)}% vs base</span>`
+      : '';
+    document.getElementById('kpiMsSub').innerHTML = `Baseline: <span class="num">${init ? Number(init.primary_ms).toFixed(2) + ' ms' : '—'}</span> ${gainHtml}`;
+
+    document.getElementById('kpiTps').textContent = `${Number(cur.tps_median).toFixed(2)} tok/s`;
+    const tpr = cur.tok_per_round ? `${Number(cur.tok_per_round).toFixed(2)} tok/rd` : '';
+    const ttft = cur.ttft_median_s != null ? `TTFT ${Number(cur.ttft_median_s).toFixed(2)}s` : '';
+    const bTps = init ? `Base ${Number(init.tps_median).toFixed(2)}` : '';
+    document.getElementById('kpiTpsSub').textContent = [bTps, tpr, ttft].filter(Boolean).join(' · ');
+  } else {
+    document.getElementById('kpiMs').textContent = '—';
+    document.getElementById('kpiTps').textContent = '—';
+  }
+
+  const c = met.counts || {};
+  const wins = c.promoted || 0, rev = c.reverted || 0, fail = c.failed || 0;
+  document.getElementById('kpiTotalAtt').textContent = `${met.total_attempts || 0} attempts`;
+  document.getElementById('kpiWins').textContent = `${wins} win${wins === 1 ? '' : 's'}`;
+  document.getElementById('kpiCountsSub').textContent = `Promoted: ${wins} · Reverted: ${rev} · Failed: ${fail}`;
+
+  // Hardware telemetry
+  const sys = s.system || {};
+  document.getElementById('kpiLoad').textContent = sys.loadavg && sys.loadavg.length ? `load ${sys.loadavg[0]}` : 'load —';
+  const bars = [];
+  (sys.gpus || []).forEach(gpu => {
+    const used = gpu.mem_used_mib ?? 0, tot = gpu.mem_total_mib ?? 16384;
+    const pct = Math.min(100, Math.round((used / Math.max(1, tot)) * 100));
+    const right = `${Math.round(used)}/${Math.round(tot)} MiB · ${gpu.util_pct ?? 0}% · ${gpu.temp_c ?? '—'}°C`;
+    bars.push(`<div class="bar-row"><div class="bar-head"><span>GPU ${gpu.index}</span><span class="num">${right}</span></div><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div></div>`);
+  });
+  if (sys.memory && sys.memory.total_gib != null) {
+    const pct = Math.min(100, Math.round((sys.memory.used_gib / Math.max(1, sys.memory.total_gib)) * 100));
+    bars.push(`<div class="bar-row"><div class="bar-head"><span>RAM</span><span class="num">${sys.memory.available_gib} GiB free / ${sys.memory.total_gib} GiB</span></div><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div></div>`);
+  }
+  document.getElementById('hwBars').innerHTML = bars.join('') || '<span style="color:var(--dim)">No GPU/RAM sensors available</span>';
+
+  renderChart(met.series || []);
+  renderSlots(s.slots || [], live.slot_id || '');
+  renderAttempts(s.attempts || []);
+  if (activeTab === 'events') renderConsole();
+}
+
+async function pollSnapshot() {
+  if (paused) return;
+  try {
+    const r = await fetch('/api/snapshot', { cache: 'no-store' });
+    if (r.ok) renderSnapshot(await r.json());
+  } catch (_) {}
+}
+
+async function pollStream(kind) {
+  if (paused) return;
+  const st = streamBuf[kind];
+  try {
+    const r = await fetch(`/api/stream/${kind}?offset=${st.offset}`, { cache: 'no-store' });
+    if (!r.ok) return;
+    const d = await r.json();
+    if (d.reset) st.text = d.text || '';
+    else if (d.text) st.text += d.text;
+    // Keep browser buffer bounded to ~250 KB
+    if (st.text.length > 260000) st.text = st.text.slice(-220000);
+    st.offset = d.offset || 0;
+    if (activeTab === kind) renderConsole();
+  } catch (_) {}
+}
+
+function renderDiffHtml(diffText) {
+  if (!diffText) return '<div class="console" style="height:240px;"><span class="empty">No patch diff recorded for this attempt.</span></div>';
+  const lines = diffText.split('\n').map(ln => {
+    let cls = '';
+    if (ln.startsWith('+++') || ln.startsWith('---') || ln.startsWith('diff --git')) cls = 'hdr';
+    else if (ln.startsWith('@@')) cls = 'hunk';
+    else if (ln.startsWith('+')) cls = 'add';
+    else if (ln.startsWith('-')) cls = 'del';
+    return `<div class="dl ${cls}">${esc(ln || ' ')}</div>`;
+  }).join('');
+  return `<div class="diff-box">${lines}</div>`;
+}
+
+function selectDrawerTab(tab) {
+  drawerTab = tab;
+  document.querySelectorAll('#drawerTabs .tab').forEach(el => {
+    el.classList.toggle('active', el.dataset.dtab === tab);
+  });
+  renderDrawerContent();
+}
+
+function renderDrawerContent() {
+  const el = document.getElementById('drawerContent');
+  if (!drawerDetail) { el.innerHTML = ''; return; }
+  if (drawerTab === 'diff') {
+    el.innerHTML = renderDiffHtml(drawerDetail.diff);
+  } else {
+    const txt = drawerDetail[drawerTab] || '';
+    el.innerHTML = `<div class="console" style="height:56vh;">${txt ? esc(txt) : '<span class="empty">Nothing recorded for this tab.</span>'}</div>`;
+  }
+}
+
+async function openAttempt(id) {
+  selectedAttemptId = id;
+  if (lastSnap) renderAttempts(lastSnap.attempts);
+  document.getElementById('drawerBackdrop').classList.add('open');
+  document.getElementById('drawerTitle').textContent = `Attempt #${id} — Loading…`;
+  document.getElementById('drawerContent').innerHTML = '<div class="console" style="height:200px;"><span class="empty">Loading…</span></div>';
+  try {
+    const r = await fetch(`/api/attempt/${id}`, { cache: 'no-store' });
+    if (!r.ok) return;
+    drawerDetail = await r.json();
+    const a = drawerDetail.attempt;
+    document.getElementById('drawerTitle').textContent = `Attempt #${a.id}: ${a.title || a.slot_id}`;
+    document.getElementById('drawerSub').textContent = `${a.slot_id} · created ${a.created_at || '—'} · finished ${a.finished_at || 'running'}`;
+
+    const pills = [
+      `<span class="tag tag-${esc(a.status)}">${esc(a.status)}</span>`,
+      a.failed_stage ? `<span class="pill">stage: ${esc(a.failed_stage)}</span>` : '',
+      a.primary_ms_after != null ? `<span class="pill num">${Number(a.primary_ms_before || 0).toFixed(2)} → ${Number(a.primary_ms_after).toFixed(2)} ms (${a.speedup_pct >= 0 ? '+' : ''}${Number(a.speedup_pct || 0).toFixed(2)}%)</span>` : '',
+      a.tps_after != null ? `<span class="pill num">${Number(a.tps_before || 0).toFixed(1)} → ${Number(a.tps_after).toFixed(1)} tok/s</span>` : '',
+      a.commit_sha ? `<span class="pill mono">commit ${esc(a.commit_sha.slice(0,8))}</span>` : '',
+      a.revert_sha ? `<span class="pill mono">revert ${esc(a.revert_sha.slice(0,8))}</span>` : '',
+      a.promoted_sha ? `<span class="pill mono">main ${esc(a.promoted_sha.slice(0,8))}</span>` : '',
+    ].filter(Boolean);
+    document.getElementById('drawerMeta').innerHTML = pills.join('');
+
+    const hyp = document.getElementById('drawerHyp');
+    if (a.hypothesis) { hyp.style.display = 'block'; hyp.innerHTML = `<strong style="color:var(--cyan);">Hypothesis:</strong> ${esc(a.hypothesis)}`; }
+    else hyp.style.display = 'none';
+
+    const rsn = document.getElementById('drawerReason');
+    if (a.reason) { rsn.style.display = 'block'; rsn.innerHTML = `<strong style="color:var(--amber);">Outcome / Diagnostics:</strong> ${esc(a.reason)}`; }
+    else rsn.style.display = 'none';
+
+    selectDrawerTab(drawerDetail.diff ? 'diff' : 'author_raw');
+  } catch (_) {}
+}
+
+function closeDrawer() {
+  document.getElementById('drawerBackdrop').classList.remove('open');
+}
+
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
+
+// Live elapsed ticker
+setInterval(() => {
+  if (phaseStartedMs && lastSnap && lastSnap.live && lastSnap.live.running) {
+    document.getElementById('metaElapsed').textContent = fmtElapsed(Date.now() - phaseStartedMs);
+  }
+}, 1000);
+
+// Initial load + polling loops
+pollSnapshot();
+pollStream('author');
+setInterval(pollSnapshot, 1800);
+setInterval(() => { if (activeTab !== 'events') pollStream(activeTab); }, 650);
+</script>
+</body>
+</html>

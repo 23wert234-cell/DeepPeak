@@ -14,6 +14,7 @@ from .engine_mgr import EngineManager
 from .loop import ForgeLoop
 from .probe import write_probe
 from .slots import SLOTS
+from .web import WebViewerServer
 
 
 def _cmd_probe(args: argparse.Namespace) -> int:
@@ -68,6 +69,22 @@ def _cmd_run(args: argparse.Namespace) -> int:
         cfg.author.api_key = args.author_key
     if args.max_fixes is not None:
         cfg.loop.max_fix_attempts = args.max_fixes
+    if args.no_web:
+        cfg.web.enabled = False
+    if args.web_host:
+        cfg.web.host = args.web_host
+    if args.web_port is not None:
+        cfg.web.port = args.web_port
+
+    web: WebViewerServer | None = None
+    if cfg.web.enabled:
+        web = WebViewerServer(cfg, host=cfg.web.host, port=cfg.web.port)
+        try:
+            url = web.start()
+            print(f"[deeppeak] Web Viewer live at {url} (bound {cfg.web.host}:{web.bound_port})", flush=True)
+        except OSError as exc:
+            print(f"[deeppeak] Web Viewer skipped ({exc}; port {cfg.web.port} may already be running `./deeppeak ui`)", flush=True)
+            web = None
 
     loop = ForgeLoop(cfg)
     try:
@@ -78,9 +95,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print("Aborted by user; shutting down engine cleanly.")
         return 130
     finally:
+        if web is not None:
+            web.stop()
         if not args.keep_running:
             loop.engine.stop()
         loop.db.close()
+
+
+def _cmd_ui(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    host = args.host or cfg.web.host
+    port = args.port if args.port is not None else cfg.web.port
+    web = WebViewerServer(cfg, host=host, port=port)
+    web.serve_forever()
+    return 0
 
 
 def _cmd_rollback(args: argparse.Namespace) -> int:
@@ -172,7 +200,15 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--author-model", default=None, help="Override author model name")
     p_run.add_argument("--author-key", default=None, help="Override author API key")
     p_run.add_argument("--keep-running", action="store_true", help="Leave maya-ds4 running when the loop exits")
+    p_run.add_argument("--web-host", default=None, help="Bind host for built-in web viewer (default from deeppeak.toml)")
+    p_run.add_argument("--web-port", type=int, default=None, help="Bind port for built-in web viewer (default 8090)")
+    p_run.add_argument("--no-web", action="store_true", help="Disable the built-in live web viewer")
     p_run.set_defaults(func=_cmd_run)
+
+    p_ui = sub.add_parser("ui", help="Run the standalone live web viewer dashboard")
+    p_ui.add_argument("--host", default=None, help="Bind host (default 0.0.0.0)")
+    p_ui.add_argument("--port", type=int, default=None, help="Bind port (default 8090)")
+    p_ui.set_defaults(func=_cmd_ui)
 
     p_rb = sub.add_parser("rollback", help="Restore .deeppeak/maya-ds4.good and restart engine")
     p_rb.add_argument("--keep-running", action="store_true", help="Leave restored engine running")

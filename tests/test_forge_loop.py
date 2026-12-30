@@ -24,6 +24,7 @@ from forge.config import load_config
 from forge.isa_check import check_diff_safety, check_object_isa
 from forge.loop import ForgeLoop
 from forge.verifier import repetition_ratio
+from forge.web import WebViewerServer
 
 
 def _free_port() -> int:
@@ -126,16 +127,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
         req = json.loads(self.rfile.read(length).decode("utf-8"))
         messages = req.get("messages") or []
         stream = bool(req.get("stream", False))
+        sys_msg = " ".join(m.get("content", "") for m in messages if m.get("role") == "system")
+        is_author = "autonomous kernel optimization engineer" in sys_msg
 
-        if not stream:
+        if is_author:
             user_prompt = "\n".join(m.get("content", "") for m in messages if m.get("role") == "user")
             reply = next_author_reply(user_prompt)
-            body = json.dumps({"choices": [{"message": {"role": "assistant", "content": reply}}]}).encode("utf-8")
+            if not stream:
+                body = json.dumps({"choices": [{"message": {"role": "assistant", "content": reply}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {"reasoning_content": "Thinking about kernel..."}}]}).encode("utf-8") + b"\n\n")
+            for i in range(0, len(reply), 48):
+                chunk = reply[i : i + 48]
+                self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {"content": chunk}}]}).encode("utf-8") + b"\n\n")
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
             return
 
         text = answer_for_prompt(messages)
@@ -702,6 +716,114 @@ class StaticAndIsaCheckUnitTests(unittest.TestCase):
             bad_res = check_object_isa(bad_obj, strict_all_funcs=True)
             self.assertFalse(bad_res.ok, "Expected VBMI vpmultishiftqb to be rejected for Skylake-SP")
             self.assertTrue(any("vpmultishiftqb" in e for e in bad_res.errors), f"Errors: {bad_res.errors}")
+
+    def test_web_viewer_endpoints_and_live_streaming(self) -> None:
+        import urllib.request
+
+        # Reuse end-to-end harness for one winning loop, then inspect via WebViewerServer
+        harness = ForgeLoopEndToEndTest()
+        harness.setUp()
+        try:
+            plan = [
+                {
+                    "title": "web-visible AVX-512 win",
+                    "hypothesis": "Vectorize sign decoding for Skylake-SP",
+                    "edits": [
+                        {
+                            "file": "engine/src/kernels/cpu/iq_avx512_one.cpp",
+                            "search": "// ROUND_MS=50.0",
+                            "replace": "// ROUND_MS=41.0",
+                        }
+                    ],
+                }
+            ]
+            wins, loop = harness._run_plan(plan, max_loops=1)
+            self.assertEqual(wins, 1)
+
+            web = WebViewerServer(loop.cfg, host="127.0.0.1", port=0)
+            url = web.start()
+            try:
+                with urllib.request.urlopen(url + "/", timeout=5) as r:
+                    html = r.read().decode("utf-8")
+                    self.assertIn("DeepPeak Forge", html)
+                    self.assertIn("/api/snapshot", html)
+
+                with urllib.request.urlopen(url + "/api/snapshot", timeout=5) as r:
+                    snap = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(snap["metrics"]["counts"].get("promoted"), 1)
+                    self.assertGreater(snap["metrics"]["total_gain_pct"], 10.0)
+                    self.assertGreaterEqual(len(snap["metrics"]["series"]), 2)
+                    self.assertGreaterEqual(len(snap["events"]), 3)
+                    self.assertEqual(len(snap["attempts"]), 1)
+
+                with urllib.request.urlopen(url + "/api/stream/author?offset=0", timeout=5) as r:
+                    st = json.loads(r.read().decode("utf-8"))
+                    self.assertIn("web-visible AVX-512 win", st["text"])
+                    self.assertGreater(st["offset"], 0)
+
+                with urllib.request.urlopen(url + "/api/stream/build?offset=0", timeout=5) as r:
+                    bst = json.loads(r.read().decode("utf-8"))
+                    self.assertIn("web-visible AVX-512 win", bst["text"])
+
+                with urllib.request.urlopen(url + "/api/attempt/1", timeout=5) as r:
+                    det = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(det["attempt"]["status"], "promoted")
+                    self.assertIn("ROUND_MS=41.0", det["diff"])
+                    self.assertIn("web-visible AVX-512 win", det["author_raw"])
+            finally:
+                web.stop()
+                loop.db.close()
+        finally:
+            harness.tearDown()
+
+    def test_author_sse_streaming_chunks(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+        from forge.author import KernelAuthor
+        from forge.slots import get_slot
+
+        class SSEHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(n)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                events = [
+                    {"choices": [{"delta": {"reasoning_content": "Analyzing IQ2_XXS "}}]},
+                    {"choices": [{"delta": {"reasoning_content": "for Skylake-SP."}}]},
+                    {"choices": [{"delta": {"content": '```json\n{"title":"sse win","hypothesis":"fast",'}}]},
+                    {"choices": [{"delta": {"content": '"skip_slot":false,"edits":[]}\n```'}}]},
+                ]
+                for ev in events:
+                    self.wfile.write(("data: " + json.dumps(ev) + "\n\n").encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        srv = HTTPServer(("127.0.0.1", 0), SSEHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            cfg = load_config(repo_root=REPO_ROOT)
+            cfg.author.base_url = f"http://127.0.0.1:{port}/v1"
+            author = KernelAuthor(cfg)
+            seen: list[tuple[str, str]] = []
+            prop = author.propose(
+                slot=get_slot("cpu.iq2_xxs.one"),
+                baseline_summary="ms_per_round=93.2 ms",
+                lessons=[],
+                on_chunk=lambda kind, text: seen.append((kind, text)),
+            )
+            self.assertEqual(prop.title, "sse win")
+            self.assertEqual(prop.reasoning, "Analyzing IQ2_XXS for Skylake-SP.")
+            self.assertEqual(len(seen), 4)
+            self.assertEqual([k for k, _ in seen], ["reasoning", "reasoning", "content", "content"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

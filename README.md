@@ -122,8 +122,24 @@ cd ~/deepseek/DeepPeak
 # Optional: run a single bounded loop first (add --no-push for a local dry run)
 ./deeppeak run --slot cpu.iq2_xxs.one --max-loops 1
 
-# Run continuously (Ctrl+C stops after current step; press Ctrl+C twice to abort immediately)
+# Run continuously (starts the live Web Viewer on :8090 automatically; Ctrl+C twice to abort immediately)
 ./deeppeak run
+```
+
+### Live Web Viewer
+
+`./deeppeak run` automatically launches a built-in zero-dependency live dashboard on port **`8090`** (or run it standalone anytime with `./deeppeak ui`):
+
+- **Live status & pipeline stepper:** active loop, slot, attempt, phase, and elapsed timer
+- **Live DeepSeek stream:** watch DeepSeek's reasoning and generated kernel code stream in real time, plus tabs for the activity feed, build/unit-test log, and `maya-ds4` engine log
+- **Stats & hardware:** baseline vs. current `ms/round` and `tok/s`, SVG speed-history chart, and live V100 VRAM/utilization/temperature + RAM sensors
+- **Attempt inspector:** click any attempt to inspect its colorized unified `patch.diff`, hypothesis, raw output, and build logs
+
+Open `http://<server-ip>:8090` directly on your LAN, or forward it over SSH:
+
+```bash
+ssh -L 8090:127.0.0.1:8090 <user>@<server>
+# then open http://127.0.0.1:8090
 ```
 
 ### CLI Commands
@@ -133,7 +149,8 @@ cd ~/deepseek/DeepPeak
 | `./deeppeak probe` | Probe CPU flags, memory, and GPUs and save `data/hw/<date>.json` |
 | `./deeppeak build [targets...]` | Compile `maya-ds4` and standalone CPU test targets |
 | `./deeppeak baseline [--reset]` | Start `maya-ds4` (`--tp 2`) and record golden parity + baseline speed |
-| `./deeppeak run [--slot ID] [--max-loops N] [--no-push]` | Run the autonomous write → build → push → restart → verify loop |
+| `./deeppeak run [--slot ID] [--max-loops N] [--no-push] [--no-web]` | Run the autonomous write → build → push → restart → verify loop (with live web viewer on `:8090`) |
+| `./deeppeak ui [--host 0.0.0.0] [--port 8090]` | Run the standalone live web viewer dashboard |
 | `./deeppeak status` | Show current best speed, baseline delta, and recent attempts |
 | `./deeppeak rollback` | Restore `.deeppeak/maya-ds4.good` and restart the engine |
 | `./deeppeak slots` | List all optimization slots and their allowlisted files |

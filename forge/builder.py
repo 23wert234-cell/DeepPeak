@@ -7,7 +7,9 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import threading
 import time
+from typing import Callable
 
 from .config import DeepPeakConfig
 from .isa_check import CheckResult, check_build_objects_isa
@@ -42,7 +44,59 @@ class Builder:
             cmd.extend(targets)
         return cmd
 
-    def build_targets(self, targets: tuple[str, ...], stage_candidate: bool = True) -> BuildResult:
+    def _run_streaming(
+        self,
+        cmd: list[str],
+        cwd: Path,
+        env: dict[str, str],
+        timeout_s: int,
+        on_output: Callable[[str], None] | None = None,
+    ) -> tuple[int, str, bool]:
+        """Run a subprocess, streaming output chunks to on_output while enforcing timeout_s."""
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            bufsize=1,
+        )
+        chunks: list[str] = []
+        timed_out = False
+
+        def _kill_on_timeout() -> None:
+            nonlocal timed_out
+            timed_out = True
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        timer = threading.Timer(timeout_s, _kill_on_timeout)
+        timer.daemon = True
+        timer.start()
+        try:
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    chunks.append(line)
+                    if on_output:
+                        on_output(line)
+            finally:
+                proc.stdout.close()
+            proc.wait()
+        finally:
+            timer.cancel()
+        return int(proc.returncode or 0), "".join(chunks), timed_out
+
+    def build_targets(
+        self,
+        targets: tuple[str, ...],
+        stage_candidate: bool = True,
+        on_output: Callable[[str], None] | None = None,
+    ) -> BuildResult:
         t0 = time.monotonic()
         cmd = self._build_command(targets)
         env = os.environ.copy()
@@ -55,34 +109,25 @@ class Builder:
         env["DEEPPEAK_CXX"] = self.cfg.build.cxx
         env["DEEPPEAK_CPU_FLAGS"] = " ".join(self.cfg.build.cpu_flags)
 
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(self.cfg.repo_root),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                timeout=self.cfg.build.build_timeout_s,
-            )
-        except subprocess.TimeoutExpired as exc:
-            tail = (exc.stdout or "")[-4000:] if isinstance(exc.stdout, str) else ""
+        rc, output, timed_out = self._run_streaming(
+            cmd, self.cfg.repo_root, env, self.cfg.build.build_timeout_s, on_output=on_output
+        )
+        dur = time.monotonic() - t0
+        tail = output[-6000:]
+        if timed_out:
             return BuildResult(
                 ok=False,
                 stage="build",
                 summary=f"Build timed out after {self.cfg.build.build_timeout_s}s",
                 log_tail=tail,
-                duration_s=time.monotonic() - t0,
+                duration_s=dur,
             )
 
-        dur = time.monotonic() - t0
-        tail = (proc.stdout or "")[-6000:]
-        if proc.returncode != 0:
+        if rc != 0:
             return BuildResult(
                 ok=False,
                 stage="build",
-                summary=f"Build failed (exit {proc.returncode})",
+                summary=f"Build failed (exit {rc})",
                 log_tail=tail,
                 duration_s=dur,
             )
@@ -112,16 +157,29 @@ class Builder:
             candidate_binary=cand_path,
         )
 
-    def build_and_precheck(self, slot: SlotSpec) -> BuildResult:
+    def build_and_precheck(
+        self,
+        slot: SlotSpec,
+        on_output: Callable[[str], None] | None = None,
+        on_stage: Callable[[str, str], None] | None = None,
+    ) -> BuildResult:
         """Compile slot targets into staging binary, run ISA check, and run standalone unit tests."""
-        res = self.build_targets(slot.build_targets, stage_candidate=True)
+        if on_stage:
+            on_stage("building", f"Compiling {', '.join(slot.build_targets)}")
+        res = self.build_targets(slot.build_targets, stage_candidate=True, on_output=on_output)
         if not res.ok:
             return res
 
         # 1. Static ISA check on compiled CPU objects
         if self.cfg.checks.run_isa_check and slot.kind == "cpu" and slot.isa_check_globs:
+            if on_stage:
+                on_stage("isa_check", "Scanning compiled objects for unsupported Skylake-SP instructions")
+            if on_output:
+                on_output("\n=== Skylake-SP ISA object scan ===\n")
             isa_res = check_build_objects_isa(self.cfg.build.build_dir, slot.isa_check_globs)
             res.isa_result = isa_res
+            if on_output:
+                on_output(isa_res.summary() + "\n")
             if not isa_res.ok:
                 return BuildResult(
                     ok=False,
@@ -136,6 +194,10 @@ class Builder:
         if self.cfg.checks.run_unit_tests and slot.unit_tests:
             test_outputs: dict[str, str] = {}
             for spec in slot.unit_tests:
+                if on_stage:
+                    on_stage("unit_tests", f"Running bit-exact test: {spec.name}")
+                if on_output:
+                    on_output(f"\n=== Unit test: {spec.name} ===\n")
                 test_bin = self.cfg.build.build_dir / spec.binary
                 if not test_bin.exists():
                     return BuildResult(
@@ -148,19 +210,16 @@ class Builder:
                 env = os.environ.copy()
                 for k, v in spec.env:
                     env[k] = v
-                try:
-                    tproc = subprocess.run(
-                        [str(test_bin), *spec.args],
-                        cwd=str(self.cfg.build.build_dir),
-                        env=env,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        errors="replace",
-                        timeout=self.cfg.checks.unit_test_timeout_s,
-                    )
-                except subprocess.TimeoutExpired as exc:
-                    out = (exc.stdout or "")[-4000:] if isinstance(exc.stdout, str) else ""
+                rc, raw_out, timed_out = self._run_streaming(
+                    [str(test_bin), *spec.args],
+                    self.cfg.build.build_dir,
+                    env,
+                    self.cfg.checks.unit_test_timeout_s,
+                    on_output=on_output,
+                )
+                out = raw_out[-4000:]
+                test_outputs[spec.name] = out
+                if timed_out:
                     return BuildResult(
                         ok=False,
                         stage="unit_test",
@@ -170,14 +229,11 @@ class Builder:
                         isa_result=res.isa_result,
                         test_outputs=test_outputs,
                     )
-
-                out = (tproc.stdout or "")[-4000:]
-                test_outputs[spec.name] = out
-                if tproc.returncode != 0:
+                if rc != 0:
                     return BuildResult(
                         ok=False,
                         stage="unit_test",
-                        summary=f"Unit test '{spec.name}' failed (exit {tproc.returncode})",
+                        summary=f"Unit test '{spec.name}' failed (exit {rc})",
                         log_tail=out,
                         duration_s=res.duration_s,
                         isa_result=res.isa_result,

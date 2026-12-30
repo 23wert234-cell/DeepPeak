@@ -119,3 +119,9 @@ max_tokens_reasoning = 256
 [paths]
 state_dir = ".deeppeak"
 results_md = "docs/RESULTS.md"
+
+[web]
+# Built-in live dashboard served alongside `./deeppeak run` (or standalone via `./deeppeak ui`)
+enabled = true
+host = "0.0.0.0"
+port = 8090

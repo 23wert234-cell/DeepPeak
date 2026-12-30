@@ -70,8 +70,10 @@ class ForgeDB:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(path))
+        self.conn = sqlite3.connect(str(path), timeout=10.0)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA busy_timeout=5000")
         self.conn.executescript(SCHEMA)
         self.conn.commit()
 
@@ -182,6 +184,22 @@ class ForgeDB:
         rows = self.conn.execute(
             "SELECT * FROM attempts ORDER BY id DESC LIMIT ?",
             (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_attempt(self, attempt_id: int) -> dict[str, Any] | None:
+        row = self.conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def all_slots(self) -> dict[str, dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM slots").fetchall()
+        return {str(r["slot_id"]): dict(r) for r in rows}
+
+    def lessons_for_attempt(self, attempt_id: int) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT id, slot_id, attempt_id, outcome, summary, detail, created_at "
+            "FROM lessons WHERE attempt_id = ? ORDER BY id ASC",
+            (attempt_id,),
         ).fetchall()
         return [dict(r) for r in rows]
 

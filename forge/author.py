@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Callable
 import urllib.error
 import urllib.request
 
@@ -30,6 +30,7 @@ class Proposal:
     skip_reason: str = ""
     edits: list[FileEdit] = field(default_factory=list)
     raw_response: str = ""
+    reasoning: str = ""
 
 
 @dataclass
@@ -151,7 +152,13 @@ class KernelAuthor:
     def __init__(self, cfg: DeepPeakConfig) -> None:
         self.cfg = cfg
 
-    def _call_llm(self, system_prompt: str, user_prompt: str, temperature: float) -> str:
+    def _call_llm(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float,
+        on_chunk: Callable[[str, str], None] | None = None,
+    ) -> tuple[str, str]:
         url = self.cfg.author.base_url.rstrip("/") + "/chat/completions"
         headers = {"Content-Type": "application/json"}
         if self.cfg.author.api_key:
@@ -165,7 +172,7 @@ class KernelAuthor:
             ],
             "max_tokens": self.cfg.author.max_tokens,
             "temperature": temperature,
-            "stream": False,
+            "stream": True,
         }
         if self.cfg.author.reasoning_effort:
             body["reasoning_effort"] = self.cfg.author.reasoning_effort
@@ -173,19 +180,69 @@ class KernelAuthor:
         req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.cfg.author.timeout_s) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if "text/event-stream" not in ctype:
+                    # Fallback for non-streaming / mock OpenAI servers that return a single JSON response
+                    raw_body = resp.read().decode("utf-8", errors="replace")
+                    if not raw_body.lstrip().startswith("data:"):
+                        data = json.loads(raw_body)
+                        choices = data.get("choices") or []
+                        if not choices:
+                            raise RuntimeError(f"Author LLM returned no choices: {str(data)[:300]}")
+                        msg = choices[0].get("message") or {}
+                        reasoning = str(msg.get("reasoning_content") or "")
+                        content = str(msg.get("content") or "")
+                        if on_chunk:
+                            if reasoning:
+                                on_chunk("reasoning", reasoning)
+                            if content:
+                                on_chunk("content", content)
+                        if not content.strip():
+                            raise RuntimeError("Author LLM returned empty message content")
+                        return content, reasoning
+                    lines_iter = (ln.encode("utf-8") for ln in raw_body.splitlines())
+                else:
+                    lines_iter = resp
+
+                reasoning_parts: list[str] = []
+                content_parts: list[str] = []
+                for raw_line in lines_iter:
+                    if not raw_line.startswith(b"data:"):
+                        continue
+                    payload = raw_line[5:].strip()
+                    if not payload or payload == b"[DONE]":
+                        if payload == b"[DONE]":
+                            break
+                        continue
+                    ev = json.loads(payload)
+                    if ev.get("error"):
+                        raise RuntimeError(f"Author LLM stream error: {str(ev['error'])[:300]}")
+                    choices = ev.get("choices") or []
+                    if not choices:
+                        continue
+                    ch = choices[0]
+                    delta = ch.get("delta") or ch.get("message") or {}
+                    rc = delta.get("reasoning_content")
+                    if rc:
+                        s = str(rc)
+                        reasoning_parts.append(s)
+                        if on_chunk:
+                            on_chunk("reasoning", s)
+                    ct = delta.get("content")
+                    if ct:
+                        s = str(ct)
+                        content_parts.append(s)
+                        if on_chunk:
+                            on_chunk("content", s)
         except urllib.error.HTTPError as exc:
             err = exc.read()[:500].decode("utf-8", errors="replace")
             raise RuntimeError(f"Author LLM HTTP {exc.code}: {err}") from exc
 
-        choices = data.get("choices") or []
-        if not choices:
-            raise RuntimeError(f"Author LLM returned no choices: {str(data)[:300]}")
-        msg = choices[0].get("message") or {}
-        content = msg.get("content") or ""
+        content = "".join(content_parts)
+        reasoning = "".join(reasoning_parts)
         if not content.strip():
             raise RuntimeError("Author LLM returned empty message content")
-        return str(content)
+        return content, reasoning
 
     def build_prompt(
         self,
@@ -263,10 +320,11 @@ class KernelAuthor:
         baseline_summary: str,
         lessons: list[dict[str, Any]],
         feedback: FailureFeedback | None = None,
+        on_chunk: Callable[[str, str], None] | None = None,
     ) -> Proposal:
         prompt = self.build_prompt(slot, baseline_summary, lessons, feedback=feedback)
         temp = self.cfg.author.fix_temperature if feedback is not None else self.cfg.author.temperature
-        raw = self._call_llm(SYSTEM_PROMPT, prompt, temperature=temp)
+        raw, reasoning = self._call_llm(SYSTEM_PROMPT, prompt, temperature=temp, on_chunk=on_chunk)
         obj = extract_json_payload(raw)
 
         edits: list[FileEdit] = []
@@ -289,6 +347,7 @@ class KernelAuthor:
             skip_reason=str(obj.get("skip_reason") or "")[:400],
             edits=edits,
             raw_response=raw,
+            reasoning=reasoning,
         )
 
     def apply_edits(self, slot: SlotSpec, edits: list[FileEdit]) -> list[str]:
