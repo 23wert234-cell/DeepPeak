@@ -74,6 +74,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         wins = loop.run(forced_slot=args.slot, max_loops=args.max_loops)
         print(f"Done. Promoted wins: {wins}")
         return 0
+    except KeyboardInterrupt:
+        print("Aborted by user; shutting down engine cleanly.")
+        return 130
     finally:
         if not args.keep_running:
             loop.engine.stop()

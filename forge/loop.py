@@ -47,8 +47,11 @@ class ForgeLoop:
         self._stop_requested = False
 
     def request_stop(self, *_args: object) -> None:
+        if self._stop_requested:
+            self.log("Second stop signal received; aborting immediately and stopping engine...")
+            raise KeyboardInterrupt
         self._stop_requested = True
-        self.log("Stop signal received; finishing current step cleanly...")
+        self.log("Stop signal received; stopping after current step (press Ctrl+C again to abort immediately)...")
 
     def _baseline_metrics(self) -> BenchMetrics | None:
         raw = self.db.get_kv("baseline_metrics")
@@ -253,6 +256,12 @@ class ForgeLoop:
 
             (attempt_dir / "author_raw.txt").write_text(proposal.raw_response, encoding="utf-8")
             self.db.update_attempt(attempt_id, title=proposal.title, hypothesis=proposal.hypothesis)
+
+            if self._stop_requested:
+                self.db.update_attempt(
+                    attempt_id, status="skipped", reason="Stopped by user before applying edits", finished_at=utcnow()
+                )
+                return False
 
             if proposal.skip_slot:
                 self.log(f"Author closed slot {slot.id}: {proposal.skip_reason}")
