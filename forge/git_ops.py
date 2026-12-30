@@ -43,9 +43,11 @@ class GitOps:
     def short_sha(self, ref: str = "HEAD") -> str:
         return self._run("rev-parse", "--short", ref).stdout.strip()
 
+    def dirty_status(self) -> str:
+        return self._run("status", "--porcelain").stdout.strip()
+
     def is_clean(self) -> bool:
-        out = self._run("status", "--porcelain").stdout.strip()
-        return out == ""
+        return self.dirty_status() == ""
 
     def changed_files(self) -> list[str]:
         out = self._run("diff", "--name-only").stdout.splitlines()
@@ -67,9 +69,11 @@ class GitOps:
 
     def ensure_work_branch(self) -> str:
         """Ensure we are on work_branch (default forge/auto), clean, created from main if absent."""
-        if not self.is_clean():
+        dirty = self.dirty_status()
+        if dirty:
             raise GitError(
-                "Repository working tree is dirty. Commit or stash your local changes before starting Forge."
+                "Repository working tree is dirty. Commit or stash your local changes before starting Forge.\n"
+                f"{dirty}"
             )
 
         work = self.cfg.work_branch

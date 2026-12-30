@@ -4,3 +4,4 @@ __pycache__/
 .deeppeak/
 .venv/
 third_party/llama.cpp/
+data/hw/
